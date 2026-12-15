@@ -47,7 +47,13 @@ Written before the code; each line is checked by a test, a curl or a headless wa
     most 10000 rows and 5 MB per instance, 20 instances per address a day, owner writes 60 a minute per instance.
     A daily job removes instances unused for 90 days and records older than `keepDays`.
 13. A collection with `step` accepts unique datetimes only on its grid, so records a few minutes apart never
-    both pass.
+    both pass. With `steps` the value read from the single record must be one of the listed lengths.
+14. Every notify email is built when it is sent, from the app's current schema in its repository: never from
+    the schema an instance stored. A daily job rewrites each stored schema to the app's current one; an instance
+    of an app no longer in `src/apps.js` is disabled (410 on every call but the owner's reads, no mail).
+15. Caps per recipient address across all instances (sha256 of the address): one confirmation email and three
+    guest emails a day. A record the owner makes mails no guest. Per address limits count an IPv6 address by its
+    /64. At most 500 new instances a day in total.
 9. `GET /a/<app>/<instance>/...` serves the app's `public/` folder from GitHub (main), only for apps in
    `src/apps.js`, with correct content types, short caching, no path tricks (`..`, odd characters, unknown types
    give 404).
@@ -62,8 +68,8 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
 | Call | Who | What |
 | :- | :- | :- |
 | `POST /api/instances` | anyone (rate limited) | `{ app, ownerEmail?, tz? }` gives `{ id, key, link }`; `ownerEmail` gets a confirmation email |
-| `GET /api/i/<i>` | owner | app, schema, owner email, `mail: { state, verified, pending, sent, failed }` |
-| `PATCH /api/i/<i>` | owner | `{ ownerEmail?, tz?, schema? }`; a new or unconfirmed address gets a confirmation email (3 a day at most); `schema` (any value) reads the app's schema again |
+| `GET /api/i/<i>` | owner | app, schema, owner email, `mail: { state, verified, confirmSent, pending, sent, failed }`; `confirmSent: false` means the address was saved before confirmation existed and must be saved again |
+| `PATCH /api/i/<i>` | owner | `{ ownerEmail?, tz?, schema? }`; a new or unconfirmed address gets a confirmation email; over the cap (3 a day per instance, 1 a day per address) it answers 429 `{ capped: true }` and keeps the old address; `schema` (any value) reads the app's schema again |
 | `GET /api/i/<i>/c/<c>` | owner: everything; public: `publicFields` of live records, or a public single record | list or single record |
 | `POST /api/i/<i>/c/<c>` | owner, or public when `create` is allowed | `{ data, lang?, tz? }` gives `{ record, cancel }` (201), 409 `{ taken: true }` on a unique clash |
 | `PUT /api/i/<i>/c/<c>` | owner | single record: `{ data }` |
@@ -114,6 +120,7 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
 * `step`: minutes (1 to 1440), or `"<single collection>.<path>"` to a whole number in that record (read when a
   record is made; none there yet means 409). Unique datetime fields must then be whole multiples of it, counted
   in minutes from 1970 in UTC.
+* `steps`: with a `step` read from a single record, the lengths that value may have (Slots: 15, 30, 45, 60).
 * `keepDays`: records older than this (by creation) are removed by the daily job.
 
 ## Known trade offs
