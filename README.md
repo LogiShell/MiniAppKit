@@ -137,6 +137,17 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
   allowlist are served, so that is accepted.
 * Emails that gave up (5 tries over about seven hours) are not sent later by themselves.
 
+* The daily cleanup runs one DELETE per instance per collection with `keepDays`. Past roughly 1000 instances it
+  would hit the D1 limit of queries per invocation and stop partway. To fix later with one set based DELETE.
+* Cancelled rows count toward `max` and live up to about two days before the cleanup removes them. Book and
+  cancel loops at the public rate (60 an hour) can fill a Slots instance (max 2000) and close its page to real
+  guests for a while.
+* Public page views do not count as use. A link that is only viewed, while the owner never opens the shell, is
+  deleted after 90 days without warning.
+* A new link made with an owner email that is already over its daily confirmation cap stores no email, and the
+  shell then says no email is set instead of saying the cap was reached. The owner can save the email again the
+  next day.
+
 ## Work on it
 
 * Tests: `npm test` (node, no dependencies).
