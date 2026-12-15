@@ -1,0 +1,12 @@
+{
+  "name": "mini-app-kit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "dev": "pnpm dlx wrangler@4 dev --port 8790",
+    "db:local": "pnpm dlx wrangler@4 d1 migrations apply service_kit --local",
+    "db:remote": "doppler run --project logishell --config dev -- pnpm dlx wrangler@4 d1 migrations apply service_kit --remote",
+    "deploy": "doppler run --project logishell --config dev -- pnpm dlx wrangler@4 deploy"
+  }
+}

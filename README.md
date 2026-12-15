@@ -105,7 +105,7 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
   (50 emails a day) and rate limits keep that small.
 * All hosted pages share the origin kit.lsh.dev, so their `localStorage` is shared. Only LogiShell repos in the
   allowlist are served, so that is accepted.
-* Emails that gave up (5 tries over about a day) are not sent later by themselves.
+* Emails that gave up (5 tries over about seven hours) are not sent later by themselves.
 
 ## Work on it
 

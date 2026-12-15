@@ -1,0 +1,24 @@
+{
+  // kit.lsh.dev: one shared backend for LogiShell mini apps. Content, not platform: this repository only.
+  "name": "service-kit",
+  "main": "src/index.js",
+  "compatibility_date": "2025-10-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "kit.lsh.dev", "custom_domain": true }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "service_kit", "database_id": "02b5c051-9689-4129-8724-cce1284e31fc", "migrations_dir": "migrations" }
+  ],
+  // One queue, used only for email retries. The kit counts tries itself and gives up after 5.
+  "queues": {
+    "producers": [{ "queue": "service-kit-email", "binding": "MAIL_QUEUE" }],
+    "consumers": [{ "queue": "service-kit-email", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 10, "retry_delay": 60 }]
+  },
+  // Sender kit@lsh.dev. Works once lsh.dev is onboarded to Email Sending; until then every send fails and waits.
+  "send_email": [{ "name": "EMAIL" }],
+  // Per visitor address, per Cloudflare location. 8811 and 8812 are this worker's own ids in the account.
+  "ratelimits": [
+    { "name": "CREATE_LIMIT", "namespace_id": "8811", "simple": { "limit": 5, "period": 60 } },
+    { "name": "WRITE_LIMIT", "namespace_id": "8812", "simple": { "limit": 20, "period": 60 } }
+  ],
+  "observability": { "enabled": true }
+}
