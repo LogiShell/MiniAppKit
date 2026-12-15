@@ -65,11 +65,14 @@ async function limited(binding, key) {
 }
 
 /** The service block of an allowlisted app, read from its logishell.json on GitHub. */
-async function appSchema(appId) {
+/** Where a file of an app's repository is read from: GitHub main, or a local folder server while testing. */
+const repoFile = (env, a, path) => env.PAGES_FROM ? `${env.PAGES_FROM}/${a.repo}/${path}` : `https://raw.githubusercontent.com/${ORG}/${a.repo}/${BRANCH}/${path}`;
+
+async function appSchema(env, appId) {
   const a = appOf(appId);
   if (!a) return { error: 'Это приложение не подключено к kit. Пришлите schema в запросе.' };
   let r;
-  try { r = await fetch(`https://raw.githubusercontent.com/${ORG}/${a.repo}/${BRANCH}/logishell.json`, { cf: { cacheTtl: 60, cacheEverything: true } }); } catch { r = null; }
+  try { r = await fetch(repoFile(env, a, 'logishell.json'), { cf: { cacheTtl: 60, cacheEverything: true } }); } catch { r = null; }
   if (!r || !r.ok) return { error: 'Не получилось прочитать logishell.json приложения.' };
   let manifest;
   try { manifest = await r.json(); } catch { return { error: 'logishell.json приложения не читается.' }; }
@@ -175,7 +178,7 @@ function notFoundPage() {
   return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Не нашёл</title><p style="font:16px/1.5 system-ui;margin:40px">Такой страницы нет. Проверьте ссылку.</p>', { status: 404, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
 }
 
-async function page(req, url, appId, inst, rest) {
+async function page(req, env, url, appId, inst, rest) {
   const a = appOf(appId);
   if (!a || !INSTANCE.test(inst)) return notFoundPage();
   if (rest === undefined) return Response.redirect(`${url.origin}/a/${appId}/${inst}/${url.search}`, 301);
@@ -186,7 +189,7 @@ async function page(req, url, appId, inst, rest) {
   const type = ext && TYPES[ext];
   if (!type) return notFoundPage();
   let r;
-  try { r = await fetch(`https://raw.githubusercontent.com/${ORG}/${a.repo}/${BRANCH}/public/${path}`, { cf: { cacheTtl: 60, cacheEverything: true } }); } catch { r = null; }
+  try { r = await fetch(repoFile(env, a, `public/${path}`), { cf: { cacheTtl: 60, cacheEverything: true } }); } catch { r = null; }
   if (!r || !r.ok) return notFoundPage();
   return new Response(req.method === 'HEAD' ? null : r.body, {
     status: 200,
@@ -202,13 +205,13 @@ async function page(req, url, appId, inst, rest) {
 
 // ---------------------------------------------------------------- API
 
-async function createInstance(req, env, ip) {
+async function createInstance(req, env, ip, origin) {
   if (await limited(env.CREATE_LIMIT, ip)) return fail(429, 'Слишком часто. Попробуйте через минуту.');
   const b = await body(req);
   if (b.error) return fail(400, b.error);
   const v = b.value || {};
   if (typeof v.app !== 'string' || !APP.test(v.app)) return fail(400, 'Укажите app: латинские буквы, цифры и дефис.');
-  const s = v.schema === undefined ? await appSchema(v.app) : validateSchema(v.schema);
+  const s = v.schema === undefined ? await appSchema(env, v.app) : validateSchema(v.schema);
   if (s.error) return fail(400, s.error);
   let ownerEmail = null;
   if (v.ownerEmail !== undefined && v.ownerEmail !== null && v.ownerEmail !== '') {
@@ -220,11 +223,11 @@ async function createInstance(req, env, ip) {
   const key = randomHex(24);
   await env.DB.prepare('INSERT INTO instances (id, app, key_hash, schema, owner_email, tz, created) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .bind(id, v.app, await sha256(key), JSON.stringify(s.schema), ownerEmail, tz, new Date().toISOString()).run();
-  const link = appOf(v.app) ? `${ORIGIN}/a/${v.app}/${id}/` : null;
+  const link = appOf(v.app) ? `${origin}/a/${v.app}/${id}/` : null;
   return json({ id, key, link }, 201);
 }
 
-async function instanceApi(req, env, ctx, ip, id, rest) {
+async function instanceApi(req, env, ctx, ip, id, rest, origin) {
   if (!INSTANCE.test(id)) return fail(404, 'Такого нет.');
   const inst = await env.DB.prepare('SELECT * FROM instances WHERE id = ?').bind(id).first();
   if (!inst) return fail(404, 'Такого нет.');
@@ -238,7 +241,7 @@ async function instanceApi(req, env, ctx, ip, id, rest) {
   if (rest.length === 0) {
     if (!owner) return fail(401, 'Нет доступа.');
     if (m === 'GET') {
-      return json({ id: inst.id, app: inst.app, schema, ownerEmail: inst.owner_email, tz: inst.tz, created: inst.created, link: appOf(inst.app) ? `${ORIGIN}/a/${inst.app}/${inst.id}/` : null, mail: await mailState(env, inst) });
+      return json({ id: inst.id, app: inst.app, schema, ownerEmail: inst.owner_email, tz: inst.tz, created: inst.created, link: appOf(inst.app) ? `${origin}/a/${inst.app}/${inst.id}/` : null, mail: await mailState(env, inst) });
     }
     if (m === 'PATCH') {
       const b = await body(req);
@@ -255,7 +258,7 @@ async function instanceApi(req, env, ctx, ip, id, rest) {
         sets.push('tz = ?'); args.push(v.tz);
       }
       if (v.schema !== undefined) {
-        const s = v.schema === 'app' ? await appSchema(inst.app) : validateSchema(v.schema);
+        const s = v.schema === 'app' ? await appSchema(env, inst.app) : validateSchema(v.schema);
         if (s.error) return fail(400, s.error);
         sets.push('schema = ?'); args.push(JSON.stringify(s.schema));
       }
@@ -383,14 +386,14 @@ export default {
       if (path.startsWith('/api/')) {
         if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
         if (path === '/api/instances' || path === '/api/instances/') {
-          return req.method === 'POST' ? await createInstance(req, env, ip) : fail(405, 'Так нельзя.');
+          return req.method === 'POST' ? await createInstance(req, env, ip, url.origin) : fail(405, 'Так нельзя.');
         }
         const parts = path.split('/').filter(Boolean); // api, i, :id, ...
-        if (parts[1] === 'i' && parts[2]) return await instanceApi(req, env, ctx, ip, parts[2], parts.slice(3));
+        if (parts[1] === 'i' && parts[2]) return await instanceApi(req, env, ctx, ip, parts[2], parts.slice(3), url.origin);
         return fail(404, 'Не нашёл.');
       }
       const a = path.match(/^\/a\/([^/]+)\/([^/]+)(?:\/(.*))?$/);
-      if (a && ['GET', 'HEAD'].includes(req.method)) return await page(req, url, a[1], a[2], a[3]);
+      if (a && ['GET', 'HEAD'].includes(req.method)) return await page(req, env, url, a[1], a[2], a[3]);
       if (path === '/') return Response.redirect(`https://github.com/${ORG}/mini-app-kit#readme`, 302);
       return notFoundPage();
     } catch (e) {

@@ -111,6 +111,8 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
 ## Work on it
 
 * Tests: `npm test` (node, no dependencies).
-* Locally: `npm run db:local` once, then `npm run dev` (wrangler on port 8790, local D1, email always fails
-  locally, which shows the retry path).
+* Locally: `npm run db:local` once, then `npm run dev` (wrangler on port 8790, local D1). Two switches in
+  `.dev.vars`, never set in production: `MAIL_OFF=1` makes every send fail, to see the retry path;
+  `PAGES_FROM=http://localhost:8791` reads app files from a local folder server (`python3 -m http.server 8791` in
+  the folder that holds the app repositories) instead of GitHub.
 * Deploy: `npm run deploy` (Cloudflare token from Doppler, project logishell). Migrations: `npm run db:remote`.
