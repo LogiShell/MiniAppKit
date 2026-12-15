@@ -15,10 +15,14 @@
   },
   // Sender kit@lsh.dev. Works once lsh.dev is onboarded to Email Sending; until then every send fails and waits.
   "send_email": [{ "name": "EMAIL" }],
-  // Per visitor address, per Cloudflare location. 8811 and 8812 are this worker's own ids in the account.
+  // Per visitor address, per Cloudflare location. 8811, 8812 and 8813 are this worker's own ids in the account.
   "ratelimits": [
     { "name": "CREATE_LIMIT", "namespace_id": "8811", "simple": { "limit": 5, "period": 60 } },
-    { "name": "WRITE_LIMIT", "namespace_id": "8812", "simple": { "limit": 20, "period": 60 } }
+    { "name": "WRITE_LIMIT", "namespace_id": "8812", "simple": { "limit": 20, "period": 60 } },
+    // Owner writes, keyed by instance.
+    { "name": "OWNER_LIMIT", "namespace_id": "8813", "simple": { "limit": 60, "period": 60 } }
   ],
+  // Once a day: remove idle instances (90 days), cancelled records (after a day), old outbox rows, keepDays.
+  "triggers": { "crons": ["17 3 * * *"] },
   "observability": { "enabled": true }
 }

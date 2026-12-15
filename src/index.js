@@ -1,13 +1,19 @@
 // kit.lsh.dev: one shared backend for LogiShell mini apps. The routes are listed in README.md.
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, isEmail, validZone, line, lang as langOf, STATUSES } from './schema.js';
-import { compose, backoff, MAX_TRIES } from './mail.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, isEmail, validZone, line, lang as langOf, STATUSES, has, stepOf, onGrid } from './schema.js';
+import { compose, composeConfirm, backoff, MAX_TRIES } from './mail.js';
 import { app as appOf, ORG, BRANCH } from './apps.js';
 
 const FROM = { email: 'kit@lsh.dev', name: 'LogiShell' };
 const ORIGIN = 'https://kit.lsh.dev';
 const MAIL_PER_DAY = 50;          // emails per instance per day, owner and guests together
-const PUBLIC_PER_HOUR = 60;       // public records per instance per hour
+const CONFIRM_PER_DAY = 3;        // confirmation emails per instance per day
+const PUBLIC_PER_HOUR = 60;       // public records per instance per hour, cancelled ones included
 const LIST_TOP = 2000;            // rows an owner list returns at most
+const ROWS_TOP = 10000;           // rows per instance, every collection and status together
+const BYTES_TOP = 5 * 1024 * 1024; // bytes of record data per instance
+const INSTANCES_PER_DAY = 20;     // instances one address may make in a day
+const IDLE_DAYS = 90;             // an instance nobody used for this long is removed
+const CANCELLED_DAYS = 1;         // a cancelled record is removed after a day
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -128,32 +134,47 @@ async function sendNow(env, ids) {
   }
 }
 
-/** Outbox rows for the notify rules of one event. Returns their ids. */
+async function queueMail(env, inst, record, who, to, mail) {
+  const id = randomId(12);
+  const now = new Date().toISOString();
+  await env.DB.prepare("INSERT INTO outbox (id, instance, record, who, to_addr, subject, text, html, status, tries, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)")
+    .bind(id, inst.id, record, who, to, mail.subject, mail.text, mail.html, now, now).run();
+  return id;
+}
+
+/** Outbox rows for the notify rules of one event. Returns their ids.
+ *  Owner mail only to a confirmed address; guest mail only for allowlisted apps, at most one per record. */
 async function notify(env, inst, schema, collection, event, record) {
-  const list = recipients(schema, collection, event, record.data, inst.owner_email);
+  const a = appOf(inst.app);
+  if (!a) return [];
+  const list = recipients(schema, collection, event, record.data, inst.owner_verified ? inst.owner_email : null);
   if (!list.length) return [];
   const since = new Date(Date.now() - 864e5).toISOString();
-  const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM outbox WHERE instance = ? AND created > ?').bind(inst.id, since).first();
-  const room = Math.max(0, MAIL_PER_DAY - n);
-  const a = appOf(inst.app);
-  const appName = a ? a.name : inst.app;
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM outbox WHERE instance = ? AND created > ? AND who != 'confirm'").bind(inst.id, since).first();
+  let room = Math.max(0, MAIL_PER_DAY - n);
   const col = schema.collections[collection];
-  const now = new Date().toISOString();
   const ids = [];
-  const stmts = [];
-  for (const { rule, to, who } of list.slice(0, room)) {
-    const mail = compose({
-      appName, col, data: record.data, event, who, rule,
-      lang: record.lang, tz: record.tz, ownerTz: inst.tz,
-      link: who === 'owner' ? (a ? a.shell : '') : (a ? `${ORIGIN}/a/${inst.app}/${inst.id}/` : ''),
-    });
-    const id = randomId(12);
-    ids.push(id);
-    stmts.push(env.DB.prepare("INSERT INTO outbox (id, instance, record, who, to_addr, subject, text, html, status, tries, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)")
-      .bind(id, inst.id, record.id, who, to, mail.subject, mail.text, mail.html, now, now));
+  let guestDone = !!(await env.DB.prepare("SELECT 1 FROM outbox WHERE record = ? AND who = 'guest' LIMIT 1").bind(record.id).first());
+  for (const { to, who } of list) {
+    if (room <= 0) break;
+    if (who === 'guest') { if (guestDone) continue; guestDone = true; }
+    const mail = compose({ appName: a.name, col, data: record.data, event, who, lang: record.lang, tz: record.tz, ownerTz: inst.tz, link: who === 'owner' ? a.shell : `${ORIGIN}/a/${inst.app}/${inst.id}/` });
+    ids.push(await queueMail(env, inst, record.id, who, to, mail));
+    room--;
   }
-  if (stmts.length) await env.DB.batch(stmts);
   return ids;
+}
+
+/** Sends the one confirmation of a new owner address. Returns the outbox ids (empty over the daily cap). */
+async function askToConfirm(env, inst, email, origin) {
+  const a = appOf(inst.app);
+  const since = new Date(Date.now() - 864e5).toISOString();
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM outbox WHERE instance = ? AND who = 'confirm' AND created > ?").bind(inst.id, since).first();
+  if (!a || n >= CONFIRM_PER_DAY) return [];
+  const token = randomHex(16);
+  await env.DB.prepare('UPDATE instances SET owner_email = ?, owner_verified = 0, verify_hash = ? WHERE id = ?').bind(email, await sha256(token), inst.id).run();
+  const mail = composeConfirm({ appName: a.name, link: `${origin}/v/${inst.id}/${token}` });
+  return [await queueMail(env, inst, null, 'confirm', email, mail)];
 }
 
 async function mailState(env, inst) {
@@ -161,8 +182,54 @@ async function mailState(env, inst) {
   const { results } = await env.DB.prepare('SELECT status, COUNT(*) AS n FROM outbox WHERE instance = ? AND created > ? GROUP BY status').bind(inst.id, since).all();
   const count = Object.fromEntries(results.map((r) => [r.status, r.n]));
   const last = await env.DB.prepare('SELECT status FROM outbox WHERE instance = ? ORDER BY created DESC LIMIT 1').bind(inst.id).first();
-  const state = !inst.owner_email ? 'off' : !last ? 'idle' : last.status === 'sent' ? 'ok' : 'waiting';
-  return { state, pending: count.pending || 0, sent: count.sent || 0, failed: count.gave_up || 0 };
+  const sending = !last ? 'idle' : last.status === 'sent' ? 'ok' : 'waiting';
+  const state = !inst.owner_email ? 'off' : sending === 'waiting' ? 'waiting' : !inst.owner_verified ? 'unconfirmed' : sending;
+  return { state, verified: !!inst.owner_verified, pending: count.pending || 0, sent: count.sent || 0, failed: count.gave_up || 0 };
+}
+
+// ---------------------------------------------------------------- confirming the owner address
+
+const confirmPage = (title, body, form) => new Response(`<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><link rel="stylesheet" href="https://shell.lsh.dev/kit/kit.css"><style>body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}main{max-width:480px;padding:24px}</style></head><body><main class="surface"><p class="eyebrow">LogiShell</p><h1>${title}</h1><p>${body}</p>${form || ''}</main></body></html>`, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer' } });
+
+/** GET shows a button (so a mail scanner that opens links confirms nothing), POST confirms. */
+async function confirmOwner(req, env, id, token) {
+  if (!INSTANCE.test(id) || !/^[0-9a-f]{32}$/.test(token)) return confirmPage('Ссылка не подходит', 'Проверьте ссылку из письма.');
+  const inst = await env.DB.prepare('SELECT id, owner_email, owner_verified, verify_hash FROM instances WHERE id = ?').bind(id).first();
+  const ok = inst && inst.verify_hash && same(await sha256(token), inst.verify_hash);
+  if (!ok) return confirmPage(inst && inst.owner_verified ? 'Уже подтверждено' : 'Ссылка устарела', inst && inst.owner_verified ? 'Письма о новых записях приходят на этот адрес.' : 'Укажите email ещё раз, придёт новое письмо.');
+  if (req.method === 'POST') {
+    await env.DB.prepare('UPDATE instances SET owner_verified = 1, verify_hash = NULL WHERE id = ?').bind(id).run();
+    return confirmPage('Готово', 'Письма о новых записях будут приходить на этот адрес.');
+  }
+  return confirmPage('Подтвердить адрес', 'Нажмите кнопку, и сюда начнут приходить письма о новых записях.', '<form method="post"><button class="primary" type="submit">Подтвердить</button></form>');
+}
+
+// ---------------------------------------------------------------- cleaning up, once a day
+
+async function cleanup(env) {
+  const day = 864e5, now = Date.now();
+  const idle = new Date(now - IDLE_DAYS * day).toISOString();
+  const { results: gone } = await env.DB.prepare('SELECT id FROM instances WHERE active < ? LIMIT 500').bind(idle).all();
+  for (const { id } of gone) {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM outbox WHERE instance = ?').bind(id),
+      env.DB.prepare('DELETE FROM records WHERE instance = ?').bind(id),
+      env.DB.prepare('DELETE FROM instances WHERE id = ?').bind(id),
+    ]);
+  }
+  await env.DB.prepare("DELETE FROM records WHERE status = 'cancelled' AND updated < ?").bind(new Date(now - CANCELLED_DAYS * day).toISOString()).run();
+  await env.DB.prepare("DELETE FROM outbox WHERE status != 'pending' AND updated < ?").bind(new Date(now - 30 * day).toISOString()).run();
+  // keepDays: a collection may ask for its old records to go.
+  const { results: all } = await env.DB.prepare('SELECT id, schema FROM instances').all();
+  for (const inst of all) {
+    let schema;
+    try { schema = JSON.parse(inst.schema); } catch { continue; }
+    for (const [name, col] of Object.entries(schema.collections)) {
+      if (col.single || !col.keepDays) continue;
+      await env.DB.prepare("DELETE FROM records WHERE instance = ? AND collection = ? AND created < ?").bind(inst.id, name, new Date(now - col.keepDays * day).toISOString()).run();
+    }
+  }
+  console.log(JSON.stringify({ cleanup: 'done', instancesRemoved: gone.length }));
 }
 
 // ---------------------------------------------------------------- hosted pages
@@ -205,13 +272,19 @@ async function page(req, env, url, appId, inst, rest) {
 
 // ---------------------------------------------------------------- API
 
-async function createInstance(req, env, ip, origin) {
+/** A new instance of an allowlisted app. The schema is always the app's own, read from its repository: a schema
+ *  sent by the caller is ignored, so nobody can make the kit mail text of their choosing. */
+async function createInstance(req, env, ctx, ip, origin) {
   if (await limited(env.CREATE_LIMIT, ip)) return fail(429, 'Слишком часто. Попробуйте через минуту.');
   const b = await body(req);
   if (b.error) return fail(400, b.error);
   const v = b.value || {};
-  if (typeof v.app !== 'string' || !APP.test(v.app)) return fail(400, 'Укажите app: латинские буквы, цифры и дефис.');
-  const s = v.schema === undefined ? await appSchema(env, v.app) : validateSchema(v.schema);
+  if (typeof v.app !== 'string' || !APP.test(v.app) || !appOf(v.app)) return fail(400, 'Такого приложения в kit нет.');
+  const creator = await sha256('creator:' + ip);
+  const since = new Date(Date.now() - 864e5).toISOString();
+  const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM instances WHERE creator = ? AND created > ?').bind(creator, since).first();
+  if (n >= INSTANCES_PER_DAY) return fail(429, 'На сегодня хватит новых ссылок. Попробуйте завтра.');
+  const s = await appSchema(env, v.app);
   if (s.error) return fail(400, s.error);
   let ownerEmail = null;
   if (v.ownerEmail !== undefined && v.ownerEmail !== null && v.ownerEmail !== '') {
@@ -221,10 +294,14 @@ async function createInstance(req, env, ip, origin) {
   const tz = validZone(v.tz) ? v.tz : null;
   const id = randomId(10);
   const key = randomHex(24);
-  await env.DB.prepare('INSERT INTO instances (id, app, key_hash, schema, owner_email, tz, created) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .bind(id, v.app, await sha256(key), JSON.stringify(s.schema), ownerEmail, tz, new Date().toISOString()).run();
-  const link = appOf(v.app) ? `${origin}/a/${v.app}/${id}/` : null;
-  return json({ id, key, link }, 201);
+  const now = new Date().toISOString();
+  await env.DB.prepare('INSERT INTO instances (id, app, key_hash, schema, owner_email, tz, created, active, creator, owner_verified) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 0)')
+    .bind(id, v.app, await sha256(key), JSON.stringify(s.schema), tz, now, now, creator).run();
+  if (ownerEmail) {
+    const ids = await askToConfirm(env, { id, app: v.app }, ownerEmail, origin);
+    if (ids.length) ctx.waitUntil(sendNow(env, ids));
+  }
+  return json({ id, key, link: `${origin}/a/${v.app}/${id}/` }, 201);
 }
 
 async function instanceApi(req, env, ctx, ip, id, rest, origin) {
@@ -236,6 +313,11 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
   if (key && !owner) return fail(401, 'Нет доступа.');
   const schema = JSON.parse(inst.schema);
   const m = req.method;
+  // Owner writes are limited per instance; any use keeps the instance from expiring.
+  if (owner && m !== 'GET' && await limited(env.OWNER_LIMIT, id)) return fail(429, 'Слишком часто. Попробуйте через минуту.');
+  if ((owner || m !== 'GET') && (!inst.active || Date.now() - Date.parse(inst.active) > 864e5)) {
+    ctx.waitUntil(env.DB.prepare('UPDATE instances SET active = ? WHERE id = ?').bind(new Date().toISOString(), id).run());
+  }
 
   // the instance itself
   if (rest.length === 0) {
@@ -248,21 +330,29 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
       if (b.error) return fail(400, b.error);
       const v = b.value || {};
       const sets = [], args = [];
+      let confirm = null;
       if (v.ownerEmail !== undefined) {
         const e = v.ownerEmail ? line(v.ownerEmail, 255) : null;
         if (e && !isEmail(e)) return fail(400, 'Проверьте email владельца.');
-        sets.push('owner_email = ?'); args.push(e);
+        // A new address, or the same one not yet confirmed: one confirmation email, nothing else until then.
+        if (!e) { sets.push('owner_email = NULL', 'owner_verified = 0', 'verify_hash = NULL'); }
+        else if (e !== inst.owner_email || !inst.owner_verified) confirm = e;
       }
       if (v.tz !== undefined) {
         if (!validZone(v.tz)) return fail(400, 'Неизвестный часовой пояс.');
         sets.push('tz = ?'); args.push(v.tz);
       }
       if (v.schema !== undefined) {
-        const s = v.schema === 'app' ? await appSchema(env, inst.app) : validateSchema(v.schema);
+        // Only ever the app's own schema, read again from its repository.
+        const s = await appSchema(env, inst.app);
         if (s.error) return fail(400, s.error);
         sets.push('schema = ?'); args.push(JSON.stringify(s.schema));
       }
       if (sets.length) await env.DB.prepare(`UPDATE instances SET ${sets.join(', ')} WHERE id = ?`).bind(...args, id).run();
+      if (confirm) {
+        const ids = await askToConfirm(env, inst, confirm, origin);
+        if (ids.length) ctx.waitUntil(sendNow(env, ids));
+      }
       return json({ ok: true });
     }
     return fail(405, 'Так нельзя.');
@@ -270,7 +360,7 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
 
   if (rest[0] !== 'c' || rest.length < 2 || rest.length > 3) return fail(404, 'Не нашёл.');
   const name = rest[1];
-  const col = NAME.test(name) && Object.hasOwn(schema.collections, name) ? schema.collections[name] : null;
+  const col = NAME.test(name) && has(schema.collections, name) ? schema.collections[name] : null;
   if (!col) return fail(404, 'Такой коллекции нет.');
 
   // a single record
@@ -315,9 +405,22 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
       const v = b.value || {};
       const r = cleanRecord(v.data, col);
       if (r.error) return fail(400, r.error);
+      let step = null;
+      if (col.step !== null && col.step !== undefined) {
+        let single = null;
+        if (typeof col.step === 'string') {
+          const row = await env.DB.prepare('SELECT data FROM records WHERE id = ?').bind(`s_${id}_${col.step.split('.')[0]}`).first();
+          single = row ? JSON.parse(row.data) : null;
+        }
+        step = stepOf(col, single);
+        if (step === undefined) return fail(409, 'Сейчас записаться нельзя: владелец ещё не всё настроил.');
+      }
+      const offGrid = onGrid(r.data, col, step);
+      if (offGrid) return fail(400, offGrid, { offGrid: true });
+      // Every row counts, cancelled ones too (they are removed a day after the cancel).
       const hourAgo = new Date(Date.now() - 3600e3).toISOString();
-      const counts = await env.DB.prepare("SELECT SUM(status != 'cancelled') AS live, SUM(created > ? AND cancel_hash IS NOT NULL) AS hour FROM records WHERE instance = ? AND collection = ?").bind(hourAgo, id, name).first();
-      if ((counts.live || 0) >= col.max) return fail(429, 'Здесь больше нет места. Напишите владельцу.', { full: true });
+      const counts = await env.DB.prepare('SELECT SUM(collection = ?) AS here, SUM(collection = ? AND created > ? AND cancel_hash IS NOT NULL) AS hour, COUNT(*) AS rows, SUM(LENGTH(data)) AS bytes FROM records WHERE instance = ?').bind(name, name, hourAgo, id).first();
+      if ((counts.here || 0) >= col.max || (counts.rows || 0) >= ROWS_TOP || (counts.bytes || 0) >= BYTES_TOP) return fail(429, 'Здесь больше нет места. Напишите владельцу.', { full: true });
       if (!owner && (counts.hour || 0) >= PUBLIC_PER_HOUR) return fail(429, 'Сейчас записаться нельзя. Попробуйте через час.');
       const cancel = owner ? null : randomHex(16);
       const record = {
@@ -352,6 +455,7 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
   let status;
   if (m === 'DELETE') {
     if (!owner && await limited(env.WRITE_LIMIT, ip)) return fail(429, 'Слишком часто. Попробуйте через минуту.');
+    if (!owner && row.status === 'done') return fail(409, 'Эту запись уже нельзя отменить.');
     status = 'cancelled';
   } else if (m === 'PATCH') {
     if (!owner) return fail(401, 'Нет доступа.');
@@ -386,7 +490,7 @@ export default {
       if (path.startsWith('/api/')) {
         if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
         if (path === '/api/instances' || path === '/api/instances/') {
-          return req.method === 'POST' ? await createInstance(req, env, ip, url.origin) : fail(405, 'Так нельзя.');
+          return req.method === 'POST' ? await createInstance(req, env, ctx, ip, url.origin) : fail(405, 'Так нельзя.');
         }
         const parts = path.split('/').filter(Boolean); // api, i, :id, ...
         if (parts[1] === 'i' && parts[2]) return await instanceApi(req, env, ctx, ip, parts[2], parts.slice(3), url.origin);
@@ -394,12 +498,21 @@ export default {
       }
       const a = path.match(/^\/a\/([^/]+)\/([^/]+)(?:\/(.*))?$/);
       if (a && ['GET', 'HEAD'].includes(req.method)) return await page(req, env, url, a[1], a[2], a[3]);
+      const v = path.match(/^\/v\/([^/]+)\/([^/]+)$/);
+      if (v && ['GET', 'POST'].includes(req.method)) {
+        if (req.method === 'POST' && await limited(env.WRITE_LIMIT, ip)) return confirmPage('Слишком часто', 'Попробуйте через минуту.');
+        return await confirmOwner(req, env, v[1], v[2]);
+      }
       if (path === '/') return Response.redirect(`https://github.com/${ORG}/mini-app-kit#readme`, 302);
       return notFoundPage();
     } catch (e) {
       console.log(JSON.stringify({ error: String(e && e.stack || e) }));
       return path.startsWith('/api/') ? fail(500, 'Что-то пошло не так. Попробуйте ещё раз.') : notFoundPage();
     }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(cleanup(env));
   },
 
   /** Email retries: one message per outbox row, backoff from mail.js, gives up after MAX_TRIES. */

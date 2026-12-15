@@ -3,12 +3,15 @@
 
 export const TYPES = ['text', 'long', 'email', 'datetime', 'number', 'bool', 'json'];
 export const CAP = { text: 200, long: 4000, email: 254, json: 32 * 1024, single: 32 * 1024, record: 16 * 1024 };
-export const LIMITS = { collections: 10, fields: 30, unique: 3, notify: 10, maxDefault: 1000, maxTop: 5000, title: 80, label: 60, subject: 120 };
+export const LIMITS = { collections: 10, fields: 30, unique: 3, notify: 10, maxDefault: 1000, maxTop: 5000, title: 80, label: 60, subject: 120, keepDaysTop: 3650 };
 export const STATUSES = ['live', 'done', 'cancelled'];
 const NAME = /^[a-z][a-z0-9_]{0,31}$/;
 const EMAIL = /^[^\s@?&#<>"',;:()[\]\\]+@[^\s@?&#<>"',;:()[\]\\/]+\.[^\s@?&#<>"',;:()[\]\\/]+$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
 const plain = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+/** Own key only: a field or a collection called "constructor" must never find Object.prototype. */
+export const has = (o, k) => !!o && Object.hasOwn(o, k);
+const STEP_REF = /^([a-z][a-z0-9_]{0,31})((\.[A-Za-z][A-Za-z0-9_]{0,31}){1,4})$/;
 const str = (v) => typeof v === 'string';
 
 /** Text without control characters, trimmed, cut to max. Not a string: ''. */
@@ -52,7 +55,7 @@ export function validateSchema(block) {
   if (!plain(block.collections) || !Object.keys(block.collections).length) return { error: 'service: нужна хотя бы одна коллекция.' };
   const names = Object.keys(block.collections);
   if (names.length > LIMITS.collections) return { error: `service: не больше ${LIMITS.collections} коллекций.` };
-  const collections = {};
+  const collections = Object.create(null);
   for (const name of names) {
     const c = block.collections[name];
     const at = `коллекция «${name}»`;
@@ -74,23 +77,23 @@ export function validateSchema(block) {
       continue;
     }
 
-    const e = only(c, ['fields', 'labels', 'unique', 'public', 'publicFields', 'max', 'title'], at);
+    const e = only(c, ['fields', 'labels', 'unique', 'public', 'publicFields', 'max', 'title', 'step', 'keepDays'], at);
     if (e) return { error: e };
     if (!plain(c.fields) || !Object.keys(c.fields).length) return { error: `${at}: нужны поля (fields).` };
     const fieldNames = Object.keys(c.fields);
     if (fieldNames.length > LIMITS.fields) return { error: `${at}: не больше ${LIMITS.fields} полей.` };
-    const fields = {};
+    const fields = Object.create(null);
     for (const f of fieldNames) {
       if (!NAME.test(f)) return { error: `${at}: имя поля «${f}» из латинских букв, цифр и _, с буквы.` };
       const spec = fieldSpec(c.fields[f]);
       if (!spec) return { error: `${at}: у поля «${f}» неизвестный тип. Типы: ${TYPES.join(', ')}, со знаком ! для обязательных.` };
       fields[f] = spec;
     }
-    let labels = {};
+    const labels = Object.create(null);
     if (c.labels !== undefined) {
       if (!plain(c.labels)) return { error: `${at}: labels должен быть объектом.` };
       for (const [f, l] of Object.entries(c.labels)) {
-        if (!fields[f]) return { error: `${at}: в labels поле «${f}», которого нет в fields.` };
+        if (!has(fields, f)) return { error: `${at}: в labels поле «${f}», которого нет в fields.` };
         const pair = str(l) ? { value: { ru: line(l, LIMITS.label) } } : bilingual(l, `${at}, подпись поля «${f}»`, LIMITS.label);
         if (pair.error) return { error: pair.error };
         if (!pair.value.ru && !pair.value.en) return { error: `${at}: пустая подпись у поля «${f}».` };
@@ -102,11 +105,11 @@ export function validateSchema(block) {
       return { error: `${at}: unique это список до ${LIMITS.unique} разных полей.` };
     }
     for (const f of unique) {
-      if (!fields[f]) return { error: `${at}: в unique поле «${f}», которого нет в fields.` };
+      if (!has(fields, f)) return { error: `${at}: в unique поле «${f}», которого нет в fields.` };
       if (['long', 'json'].includes(fields[f].type)) return { error: `${at}: поле «${f}» типа ${fields[f].type} не может быть в unique.` };
     }
     const publicFields = c.publicFields === undefined ? [] : c.publicFields;
-    if (!Array.isArray(publicFields) || publicFields.some((f) => !fields[f])) return { error: `${at}: в publicFields только поля из fields.` };
+    if (!Array.isArray(publicFields) || publicFields.some((f) => !str(f) || !has(fields, f))) return { error: `${at}: в publicFields только поля из fields.` };
     if (pub.includes('read') && !publicFields.length) return { error: `${at}: для public read перечисли publicFields.` };
     if (!pub.includes('read') && publicFields.length) return { error: `${at}: publicFields без "read" в public ничего не откроют.` };
     let max = LIMITS.maxDefault;
@@ -114,7 +117,27 @@ export function validateSchema(block) {
       if (!Number.isInteger(c.max) || c.max < 1 || c.max > LIMITS.maxTop) return { error: `${at}: max это целое от 1 до ${LIMITS.maxTop}.` };
       max = c.max;
     }
-    collections[name] = { title, fields, labels, unique, public: pub, publicFields: [...new Set(publicFields)], max };
+    let keepDays = null;
+    if (c.keepDays !== undefined) {
+      if (!Number.isInteger(c.keepDays) || c.keepDays < 1 || c.keepDays > LIMITS.keepDaysTop) return { error: `${at}: keepDays это целое от 1 до ${LIMITS.keepDaysTop}.` };
+      keepDays = c.keepDays;
+    }
+    collections[name] = { title, fields, labels, unique, public: pub, publicFields: [...new Set(publicFields)], max, keepDays, step: c.step };
+  }
+
+  // step: unique datetime fields must sit on a grid of this many minutes (counted from 1970 in UTC), so two
+  // records can never be a few minutes apart. A number, or "<single collection>.<path>" read at create time.
+  for (const [name, col] of Object.entries(collections)) {
+    if (col.single) continue;
+    const at = `коллекция «${name}»`;
+    if (col.step === undefined) { col.step = null; continue; }
+    if (!col.unique.some((f) => col.fields[f].type === 'datetime')) return { error: `${at}: step нужен только для unique поля типа datetime.` };
+    if (Number.isInteger(col.step)) {
+      if (col.step < 1 || col.step > 1440) return { error: `${at}: step это минуты от 1 до 1440.` };
+      continue;
+    }
+    const m = str(col.step) && col.step.match(STEP_REF);
+    if (!m || !has(collections, m[1]) || !collections[m[1]].single) return { error: `${at}: step это число минут или «одиночная_коллекция.путь.к.числу».` };
   }
 
   const notify = [];
@@ -123,22 +146,23 @@ export function validateSchema(block) {
     for (const [i, rule] of block.notify.entries()) {
       const at = `notify, правило ${i + 1}`;
       if (!plain(rule)) return { error: `${at}: нужен объект.` };
-      const e = only(rule, ['on', 'to', 'subject'], at);
+      const e = only(rule, ['on', 'to'], at);
       if (e) return { error: e };
       const m = str(rule.on) && rule.on.match(/^([a-z][a-z0-9_]{0,31})\.(create|cancel)$/);
-      if (!m || !collections[m[1]] || collections[m[1]].single) return { error: `${at}: on это «коллекция.create» или «коллекция.cancel» для коллекции с полями.` };
+      if (!m || !has(collections, m[1]) || collections[m[1]].single) return { error: `${at}: on это «коллекция.create» или «коллекция.cancel» для коллекции с полями.` };
       const col = collections[m[1]];
       let to = rule.to;
       if (to !== 'owner') {
         const f = str(to) && to.startsWith('field:') ? to.slice(6) : '';
-        if (!f || !col.fields[f] || col.fields[f].type !== 'email') return { error: `${at}: to это "owner" или "field:<поле типа email>".` };
+        if (!f || !has(col.fields, f) || col.fields[f].type !== 'email') return { error: `${at}: to это "owner" или "field:<поле типа email>".` };
+        if (m[2] !== 'create') return { error: `${at}: письмо гостю (field:) только на create.` };
       }
-      const subject = bilingual(rule.subject, `${at}, subject`);
-      if (subject.error) return { error: subject.error };
-      notify.push({ collection: m[1], event: m[2], to, ...(subject.value ? { subject: subject.value } : {}) });
+      notify.push({ collection: m[1], event: m[2], to });
     }
   }
-  return { schema: { collections, notify } };
+  if (notify.filter((r) => r.to !== 'owner').length > 1) return { error: 'notify: письмо гостю можно только одно.' };
+  // Plain objects again, so the schema survives JSON as it is.
+  return { schema: JSON.parse(JSON.stringify({ collections, notify })) };
 }
 
 /** One value of a field, cleaned: { value } or { error }. Empty (null, undefined, '') is { value: undefined }. */
@@ -154,7 +178,8 @@ export function cleanValue(v, spec, name) {
       if (mo < 1 || mo > 12 || day < 1 || day > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return { error: `Поле «${name}»: такого времени нет.` };
       const d = new Date(v.trim());
       if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 2000 || d.getUTCFullYear() > 2200) return { error: `Поле «${name}»: такого времени нет.` };
-      return { value: d.toISOString() };
+      // Whole minutes: 09:00:00.001 and 09:00 are the same time, so they clash on a unique field.
+      return { value: new Date(Math.floor(d.getTime() / 60000) * 60000).toISOString() };
     }
     case 'number': { const n = typeof v === 'number' ? v : str(v) && v.trim() !== '' ? Number(v) : NaN; return Number.isFinite(n) ? { value: n } : { error: `Поле «${name}»: нужно число.` }; }
     case 'bool': return typeof v === 'boolean' ? { value: v } : { error: `Поле «${name}»: нужно да или нет.` };
@@ -172,8 +197,8 @@ export function cleanRecord(input, col) {
   if (!plain(input)) return { error: 'Пустой запрос.' };
   const data = {};
   for (const [name, spec] of Object.entries(col.fields)) {
-    const label = (col.labels[name] && (col.labels[name].ru || col.labels[name].en)) || name;
-    const r = cleanValue(input[name], spec, label);
+    const label = (has(col.labels, name) && (col.labels[name].ru || col.labels[name].en)) || name;
+    const r = cleanValue(has(input, name) ? input[name] : undefined, spec, label);
     if (r.error) return { error: r.error };
     if (r.value === undefined) {
       if (spec.required) return { error: requiredText(name, spec, label) };
@@ -197,6 +222,26 @@ export function uniqueKey(data, col) {
   const parts = col.unique.map((f) => data[f]);
   if (parts.some((p) => p === undefined)) return null;
   return JSON.stringify(parts);
+}
+
+/** The step of a collection in minutes: its number, or the number found in a single record (read by the caller
+ *  and passed as `single`). null: no step. undefined: the step is declared but cannot be read yet. */
+export function stepOf(col, single) {
+  if (col.step === null || col.step === undefined) return null;
+  if (Number.isInteger(col.step)) return col.step;
+  let v = single;
+  for (const k of col.step.split('.').slice(1)) v = v && typeof v === 'object' && has(v, k) ? v[k] : undefined;
+  return Number.isInteger(v) && v >= 1 && v <= 1440 ? v : undefined;
+}
+
+/** Unique datetime fields on the grid of `step` minutes, or a sentence. */
+export function onGrid(data, col, step) {
+  if (!step) return '';
+  for (const f of col.unique) {
+    if (col.fields[f].type !== 'datetime' || data[f] === undefined) continue;
+    if ((Date.parse(data[f]) / 60000) % step !== 0) return 'Это время нельзя выбрать. Выберите время из списка.';
+  }
+  return '';
 }
 
 /** A single record: any JSON object up to CAP.single. */

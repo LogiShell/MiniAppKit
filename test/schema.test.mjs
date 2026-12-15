@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec } from '../src/schema.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid } from '../src/schema.js';
 
 const SLOTS = {
   collections: {
@@ -16,7 +16,7 @@ const SLOTS = {
   },
   notify: [
     { on: 'bookings.create', to: 'owner' },
-    { on: 'bookings.create', to: 'field:email', subject: { ru: 'Встреча назначена', en: 'Your meeting is booked' } },
+    { on: 'bookings.create', to: 'field:email' },
     { on: 'bookings.cancel', to: 'owner' },
   ],
 };
@@ -30,7 +30,7 @@ test('a valid block comes back normalised', () => {
   assert.deepEqual(s.collections.config, { single: true, title: 'config', public: ['read'] });
   assert.deepEqual(s.collections.bookings.labels, { start: { ru: 'Когда' }, name: { ru: 'Имя', en: 'Name' } });
   assert.equal(s.notify.length, 3);
-  assert.deepEqual(s.notify[1], { collection: 'bookings', event: 'create', to: 'field:email', subject: { ru: 'Встреча назначена', en: 'Your meeting is booked' } });
+  assert.deepEqual(s.notify[1], { collection: 'bookings', event: 'create', to: 'field:email' });
 });
 
 test('field specs: known types only, ! for required', () => {
@@ -61,7 +61,17 @@ test('bad blocks give one plain sentence each', () => {
   bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'b.create', to: 'owner' }] }, /notify, правило 1/);
   bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.update', to: 'owner' }] }, /notify/);
   bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.create', to: 'field:x' }] }, /типа email/);
-  bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.create', to: 'owner', subject: { de: 'Hallo' } }] }, /de/);
+  bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.create', to: 'owner', subject: { ru: 'Привет' } }] }, /лишнее поле «subject»/);
+  bad({ collections: { a: { fields: { e: 'email' } } }, notify: [{ on: 'a.cancel', to: 'field:e' }] }, /только на create/);
+  bad({ collections: { a: { fields: { e: 'email', f: 'email' } } }, notify: [{ on: 'a.create', to: 'field:e' }, { on: 'a.create', to: 'field:f' }] }, /только одно/);
+  bad({ collections: { a: { fields: { x: 'text' }, unique: ['constructor'] } } }, /unique поле «constructor»/);
+  bad({ collections: { a: { fields: { x: 'text' }, labels: { toString: 'X' } } } }, /labels поле «toString»/);
+  bad({ collections: { a: { fields: { x: 'text' }, publicFields: ['hasOwnProperty'], public: ['read'] } } }, /publicFields/);
+  bad({ collections: { a: { fields: { e: 'email' } } }, notify: [{ on: 'constructor.create', to: 'owner' }] }, /notify/);
+  bad({ collections: { a: { fields: { t: 'datetime' }, unique: ['t'], step: 0 } } }, /step/);
+  bad({ collections: { a: { fields: { t: 'datetime' }, step: 15 } } }, /unique поля типа datetime/);
+  bad({ collections: { a: { fields: { t: 'datetime' }, unique: ['t'], step: 'nope.x' } } }, /одиночная/);
+  bad({ collections: { a: { fields: { x: 'text' }, keepDays: 0 } } }, /keepDays/);
   const many = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`c${i}`, { single: true }]));
   bad({ collections: many }, /не больше 10/);
   const wide = Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`f${i}`, 'text']));
@@ -128,4 +138,33 @@ test('uniqueKey needs every unique field', () => {
   const col = validateSchema({ collections: { a: { fields: { d: 'text', t: 'text' }, unique: ['d', 't'] } } }).schema.collections.a;
   assert.equal(uniqueKey({ d: '1', t: '2' }, col), '["1","2"]');
   assert.equal(uniqueKey({ d: '1' }, col), null);
+});
+
+test('datetimes are whole minutes, so 09:00:00.001 clashes with 09:00', () => {
+  const col = ok().collections.bookings;
+  const a = cleanRecord({ start: '2026-12-15T09:00:00.001Z', name: 'A', email: 'a@b.co' }, col);
+  const b = cleanRecord({ start: '2026-12-15T09:00:59Z', name: 'B', email: 'b@b.co' }, col);
+  assert.equal(a.data.start, '2026-12-15T09:00:00.000Z');
+  assert.equal(a.ukey, b.ukey);
+});
+
+test('step: a number or a path into a single record; off the grid is refused', () => {
+  const s = validateSchema({ collections: { b: { fields: { t: 'datetime!' }, unique: ['t'], step: 'config.settings.duration' }, config: { single: true } } }).schema;
+  const col = s.collections.b;
+  assert.equal(stepOf(col, { settings: { duration: 30 } }), 30);
+  assert.equal(stepOf(col, null), undefined);
+  assert.equal(stepOf(col, { settings: { duration: '30' } }), undefined);
+  assert.equal(stepOf(col, { settings: { constructor: 1 } }), undefined);
+  assert.equal(onGrid({ t: '2026-12-15T09:30:00.000Z' }, col, 30), '');
+  assert.match(onGrid({ t: '2026-12-15T09:15:00.000Z' }, col, 30), /нельзя/);
+  const fixed = validateSchema({ collections: { b: { fields: { t: 'datetime!' }, unique: ['t'], step: 15, keepDays: 90 } } }).schema.collections.b;
+  assert.equal(stepOf(fixed, null), 15);
+  assert.equal(fixed.keepDays, 90);
+  assert.equal(stepOf(validateSchema({ collections: { b: { fields: { t: 'datetime!' }, unique: ['t'] } } }).schema.collections.b, null), null);
+});
+
+test('a field called constructor is a field like any other', () => {
+  const col = validateSchema({ collections: { constructor: { fields: { constructor: 'text', x: 'text' }, unique: ['constructor'] } } }).schema.collections.constructor;
+  assert.deepEqual(cleanRecord({ x: 'a' }, col).data, { x: 'a' });
+  assert.deepEqual(cleanRecord({ constructor: 'b' }, col).data, { constructor: 'b' });
 });
