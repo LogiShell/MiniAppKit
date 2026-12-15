@@ -89,6 +89,8 @@ const rowRecord = (r, withPrivate) => ({
 
 async function deliver(env, row) {
   if (!env.EMAIL) throw Object.assign(new Error('send_email binding is missing'), { code: 'E_NO_BINDING' });
+  // Local only (.dev.vars): the local binding always succeeds, this shows the retry path instead.
+  if (env.MAIL_OFF === '1') throw Object.assign(new Error('sending is off in this local run'), { code: 'E_LOCAL_OFF' });
   return env.EMAIL.send({ to: row.to_addr, from: FROM, subject: row.subject, text: row.text, html: row.html });
 }
 
