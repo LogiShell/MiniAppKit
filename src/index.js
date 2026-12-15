@@ -340,8 +340,8 @@ async function createInstance(req, env, ctx, ip, origin) {
   if (typeof v.app !== 'string' || !APP.test(v.app) || !appOf(v.app)) return fail(400, 'Такого приложения в kit нет.');
   const creator = await sha256('creator:' + ipKey(ip));
   const since = new Date(Date.now() - 864e5).toISOString();
-  const { n, all } = await env.DB.prepare('SELECT SUM(creator = ?) AS n, COUNT(*) AS all FROM instances WHERE created > ?').bind(creator, since).first();
-  if ((n || 0) >= INSTANCES_PER_DAY || (all || 0) >= INSTANCES_ALL_PER_DAY) return fail(429, 'На сегодня хватит новых ссылок. Попробуйте завтра.');
+  const { n, total } = await env.DB.prepare('SELECT SUM(creator = ?) AS n, COUNT(*) AS total FROM instances WHERE created > ?').bind(creator, since).first();
+  if ((n || 0) >= INSTANCES_PER_DAY || (total || 0) >= INSTANCES_ALL_PER_DAY) return fail(429, 'На сегодня хватит новых ссылок. Попробуйте завтра.');
   const s = await appSchema(env, v.app);
   if (s.error) return fail(400, s.error);
   let ownerEmail = null;
