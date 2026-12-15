@@ -1,5 +1,5 @@
 // kit.lsh.dev: one shared backend for LogiShell mini apps. The routes are listed in README.md.
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, isEmail, validZone, line, lang as langOf, STATUSES, has, stepOf, onGrid, ipKey } from './schema.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, isEmail, validZone, line, lang as langOf, STATUSES, has, stepOf, onGrid, ipKey, normalizeAddress, breaker } from './schema.js';
 import { composeFromPayload, composeConfirm, backoff, MAX_TRIES } from './mail.js';
 import { app as appOf, ORG, BRANCH } from './apps.js';
 
@@ -16,7 +16,8 @@ const IDLE_DAYS = 90;             // an instance nobody used for this long is re
 const CANCELLED_DAYS = 1;         // a cancelled record is removed after a day
 const INSTANCES_ALL_PER_DAY = 500; // new instances a day, all addresses together
 const GUEST_PER_ADDRESS = 3;      // guest emails a day to one address, all instances together
-const CONFIRM_PER_ADDRESS = 1;    // confirmation emails a day to one address, all instances together
+const CONFIRM_PER_ADDRESS = 1;
+const CAPPED_TEXT = 'Письмо для подтверждения сегодня уже отправлено. Попробуйте завтра.';    // confirmation emails a day to one address, all instances together
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -40,7 +41,7 @@ async function sha256(s) {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
   return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('');
 }
-const addrHash = (email) => sha256('to:' + String(email).trim().toLowerCase());
+const addrHash = (email) => sha256('to:' + normalizeAddress(email));
 
 function same(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
@@ -156,12 +157,18 @@ async function sendNow(env, ids) {
   }
 }
 
+/** One outbox row. Over the kit wide cap of its kind it is kept as 'skipped' with the reason and never sent;
+ *  then null comes back instead of the id. */
 async function queueMail(env, inst, record, who, to, mail, payload) {
   const id = randomId(12);
   const now = new Date().toISOString();
-  await env.DB.prepare("INSERT INTO outbox (id, instance, record, who, to_addr, to_hash, subject, text, html, payload, status, tries, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)")
-    .bind(id, inst.id, record, who, to, await addrHash(to), mail ? mail.subject : '', mail ? mail.text : '', mail ? mail.html : '', payload ? JSON.stringify(payload) : null, now, now).run();
-  return id;
+  const since = new Date(Date.now() - 864e5).toISOString();
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM outbox WHERE who = ? AND created > ? AND status != 'skipped'").bind(who, since).first();
+  const reason = breaker(who, n);
+  await env.DB.prepare('INSERT INTO outbox (id, instance, record, who, to_addr, to_hash, subject, text, html, payload, status, tries, last_error, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)')
+    .bind(id, inst.id, record, who, to, await addrHash(to), mail ? mail.subject : '', mail ? mail.text : '', mail ? mail.html : '', payload ? JSON.stringify(payload) : null, reason ? 'skipped' : 'pending', reason || null, now, now).run();
+  if (reason) console.log(JSON.stringify({ mail: 'skipped', id, who, reason }));
+  return reason ? null : id;
 }
 
 /** Emails to one address today, across every instance, of one kind. */
@@ -194,7 +201,8 @@ async function notify(env, inst, collection, event, record, byOwner) {
       if (await sentToday(env, to, 'guest') >= GUEST_PER_ADDRESS) continue;
     }
     const payload = { collection, event, who, data: record.data, lang: record.lang, tz: record.tz, ownerTz: inst.tz, link: who === 'owner' ? a.shell : `${ORIGIN}/a/${inst.app}/${inst.id}/` };
-    ids.push(await queueMail(env, inst, record.id, who, to, null, payload));
+    const queued = await queueMail(env, inst, record.id, who, to, null, payload);
+    if (queued) ids.push(queued);
     room--;
   }
   return ids;
@@ -209,7 +217,8 @@ async function askToConfirm(env, inst, email, origin) {
   const token = randomHex(16);
   await env.DB.prepare('UPDATE instances SET owner_email = ?, owner_verified = 0, verify_hash = ? WHERE id = ?').bind(email, await sha256(token), inst.id).run();
   const mail = composeConfirm({ appName: a.name, link: `${origin}/v/${inst.id}/${token}` });
-  return { ids: [await queueMail(env, inst, null, 'confirm', email, mail, null)] };
+  const queued = await queueMail(env, inst, null, 'confirm', email, mail, null);
+  return { ids: queued ? [queued] : [] };
 }
 
 async function mailState(env, inst) {
@@ -357,7 +366,8 @@ async function createInstance(req, env, ctx, ip, origin) {
     .bind(id, v.app, await sha256(key), JSON.stringify(s.schema), tz, now, now, creator).run();
   if (ownerEmail) {
     const r = await askToConfirm(env, { id, app: v.app }, ownerEmail, origin);
-    if (r.ids) ctx.waitUntil(sendNow(env, r.ids));
+    if (r.capped) return json({ id, key, link: `${origin}/a/${v.app}/${id}/`, emailError: CAPPED_TEXT }, 201);
+    if (r.ids.length) ctx.waitUntil(sendNow(env, r.ids));
   }
   return json({ id, key, link: `${origin}/a/${v.app}/${id}/` }, 201);
 }
@@ -411,8 +421,8 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
       if (sets.length) await env.DB.prepare(`UPDATE instances SET ${sets.join(', ')} WHERE id = ?`).bind(...args, id).run();
       if (confirm) {
         const r = await askToConfirm(env, inst, confirm, origin);
-        if (r.capped) return fail(429, 'Письмо для подтверждения сегодня уже отправлено. Попробуйте завтра.', { capped: true });
-        ctx.waitUntil(sendNow(env, r.ids));
+        if (r.capped) return fail(429, CAPPED_TEXT, { capped: true });
+        if (r.ids.length) ctx.waitUntil(sendNow(env, r.ids));
       }
       return json({ ok: true });
     }

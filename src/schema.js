@@ -230,6 +230,26 @@ export function uniqueKey(data, col) {
   return JSON.stringify(parts);
 }
 
+/** An email address as one mailbox, for caps per recipient: lowercased, a +tag dropped for every domain, and for
+ *  Gmail (gmail.com, googlemail.com) dots in the local part dropped and the domain made gmail.com. */
+export function normalizeAddress(email) {
+  const s = String(email || '').trim().toLowerCase();
+  const at = s.lastIndexOf('@');
+  if (at < 1) return s;
+  let local = s.slice(0, at).split('+')[0];
+  let domain = s.slice(at + 1);
+  if (domain === 'googlemail.com') domain = 'gmail.com';
+  if (domain === 'gmail.com') local = local.replace(/\./g, '');
+  return `${local}@${domain}`;
+}
+
+/** The kit wide circuit breaker: a reason to hold an email, or ''. counts: emails of that kind in the last day. */
+export const KIT_PER_DAY = { guest: 300, confirm: 100 };
+export function breaker(who, count) {
+  if (!Object.hasOwn(KIT_PER_DAY, who)) return '';
+  return count >= KIT_PER_DAY[who] ? `kit wide cap: ${KIT_PER_DAY[who]} ${who} emails a day` : '';
+}
+
 /** The key for per address limits: an IPv4 address as is, an IPv6 address by its /64 (one home or one server
  *  usually holds a whole /64, so counting single v6 addresses would not limit anything). */
 export function ipKey(ip) {

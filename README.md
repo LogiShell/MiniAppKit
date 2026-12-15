@@ -51,8 +51,10 @@ Written before the code; each line is checked by a test, a curl or a headless wa
 14. Every notify email is built when it is sent, from the app's current schema in its repository: never from
     the schema an instance stored. A daily job rewrites each stored schema to the app's current one; an instance
     of an app no longer in `src/apps.js` is disabled (410 on every call but the owner's reads, no mail).
-15. Caps per recipient address across all instances (sha256 of the address): one confirmation email and three
-    guest emails a day. A record the owner makes mails no guest. Per address limits count an IPv6 address by its
+15. Caps per recipient address across all instances (sha256 of the address, normalised: lowercase, `+tag`
+    dropped, Gmail dots dropped and googlemail.com read as gmail.com): one confirmation email and three guest
+    emails a day. A kit wide breaker holds mail over 300 guest and 100 confirmation emails a day: it stays in the
+    outbox as `skipped` with the reason, and bookings go on. A record the owner makes mails no guest. Per address limits count an IPv6 address by its
     /64. At most 500 new instances a day in total.
 9. `GET /a/<app>/<instance>/...` serves the app's `public/` folder from GitHub (main), only for apps in
    `src/apps.js`, with correct content types, short caching, no path tricks (`..`, odd characters, unknown types
@@ -144,8 +146,8 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
   guests for a while.
 * Public page views do not count as use. A link that is only viewed, while the owner never opens the shell, is
   deleted after 90 days without warning.
-* A new link made with an owner email that is already over its daily confirmation cap stores no email, and the
-  shell then says no email is set instead of saying the cap was reached. The owner can save the email again the
+* A new link made with an owner email that is already over its daily confirmation cap stores no email; the
+  answer carries `emailError` with the cap sentence and the shell shows it. The owner saves the email again the
   next day.
 
 ## Work on it

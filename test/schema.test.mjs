@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid, ipKey } from '../src/schema.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid, ipKey, normalizeAddress, breaker, KIT_PER_DAY } from '../src/schema.js';
 
 const SLOTS = {
   collections: {
@@ -184,4 +184,21 @@ test('steps: the value read from the single record must be one of the allowed le
   assert.equal(stepOf(col, { settings: { duration: 1 } }), undefined);
   assert.equal(stepOf(col, { settings: { duration: 20 } }), undefined);
   assert.match(validateSchema({ collections: { b: { fields: { t: 'datetime!' }, unique: ['t'], step: 15, steps: [15] } } }).error, /steps/);
+});
+
+test('one mailbox, one cap: plus tags and Gmail dots do not make new addresses', () => {
+  assert.equal(normalizeAddress(' Anna+promo@Example.COM '), 'anna@example.com');
+  assert.equal(normalizeAddress('a.n.n.a+x@gmail.com'), 'anna@gmail.com');
+  assert.equal(normalizeAddress('A.nna@googlemail.com'), 'anna@gmail.com');
+  assert.equal(normalizeAddress('a.nna@example.com'), 'a.nna@example.com'); // dots matter outside Gmail
+  assert.equal(normalizeAddress('first.last+1+2@sub.gmail.com'), 'first.last@sub.gmail.com');
+});
+
+test('kit wide breaker: 300 guest and 100 confirmation emails a day', () => {
+  assert.equal(breaker('guest', 299), '');
+  assert.match(breaker('guest', 300), /300 guest/);
+  assert.equal(breaker('confirm', 99), '');
+  assert.match(breaker('confirm', 100), /100 confirm/);
+  assert.equal(breaker('owner', 10000), '');
+  assert.deepEqual(KIT_PER_DAY, { guest: 300, confirm: 100 });
 });
