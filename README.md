@@ -22,10 +22,11 @@ Written before the code; each line is checked by a test, a curl or a headless wa
    types, too many collections or fields, `unique` on a field that does not exist, a notify rule that points
    nowhere, all give a short Russian sentence. A valid block comes back normalised.
 2. A record is cleaned by the same module: unknown fields dropped, required ones present, every type checked and
-   capped (text 200, long 4000, email 254, json 32 KB), datetimes kept as one canonical UTC string.
-3. `POST /api/instances { app, schema?, ownerEmail?, tz? }` returns `{ id, key }`. Without `schema` the kit reads
-   the `service` block of the app's `logishell.json` from GitHub (allowlisted apps only). The server keeps only
-   the sha256 of the key. Owner calls carry `Authorization: Bearer <key>`; a wrong key gets 401.
+   capped (text 200, long 4000, email 254, json 32 KB), datetimes kept as one canonical UTC string in whole minutes.
+3. `POST /api/instances { app, ownerEmail?, tz? }` returns `{ id, key }` for allowlisted apps only. The schema is
+   always the `service` block of the app's own `logishell.json` on GitHub; a schema in the request is ignored.
+   The server keeps only the sha256 of the key. Owner calls carry `Authorization: Bearer <key>`; a wrong key gets
+   401.
 4. Public create works only in collections that allow it and returns the record and a cancel token. The guest
    reads and cancels their own record with `x-cancel-token`. Public read returns only `publicFields` of live
    records, or a single record marked public.
@@ -36,8 +37,17 @@ Written before the code; each line is checked by a test, a curl or a headless wa
    public writes. Errors are short plain Russian sentences.
 8. A notify rule writes the email to the outbox and tries to send it at once. A failure puts one message on the
    queue `service-kit-email`, which retries with backoff and gives up after 5 tries; the outbox row keeps the
-   status. The owner sees `mail.state` (`ok`, `waiting`, `off`) and the shell can say "письма пока не
-   отправляются" instead of an error. Nothing breaks while sending is off.
+   status. The owner sees `mail.state` (`ok`, `idle`, `unconfirmed`, `waiting`, `off`) and the shell can say
+   "письма пока не отправляются" instead of an error. Nothing breaks while sending is off.
+11. The kit is no mail relay. Subjects and sentences are the kit's own. An owner address gets one confirmation
+    email (a link to a page with a button) and nothing else until it is confirmed. A guest email goes out at most
+    once per record, only for allowlisted apps, and carries no free text (only times, numbers, yes or no). The
+    owner email shows text values in quotes, marked as sent by someone.
+12. Limits on storage: every row counts toward `max` (cancelled ones too, removed a day after the cancel), at
+    most 10000 rows and 5 MB per instance, 20 instances per address a day, owner writes 60 a minute per instance.
+    A daily job removes instances unused for 90 days and records older than `keepDays`.
+13. A collection with `step` accepts unique datetimes only on its grid, so records a few minutes apart never
+    both pass.
 9. `GET /a/<app>/<instance>/...` serves the app's `public/` folder from GitHub (main), only for apps in
    `src/apps.js`, with correct content types, short caching, no path tricks (`..`, odd characters, unknown types
    give 404).
@@ -51,16 +61,18 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
 
 | Call | Who | What |
 | :- | :- | :- |
-| `POST /api/instances` | anyone (rate limited) | `{ app, schema?, ownerEmail?, tz? }` gives `{ id, key, link }` |
-| `GET /api/i/<i>` | owner | app, schema, owner email, `mail: { state, pending, sent, failed }` |
-| `PATCH /api/i/<i>` | owner | `{ ownerEmail?, tz?, schema? }`; `schema: "app"` reads it again from the app's repo |
+| `POST /api/instances` | anyone (rate limited) | `{ app, ownerEmail?, tz? }` gives `{ id, key, link }`; `ownerEmail` gets a confirmation email |
+| `GET /api/i/<i>` | owner | app, schema, owner email, `mail: { state, verified, pending, sent, failed }` |
+| `PATCH /api/i/<i>` | owner | `{ ownerEmail?, tz?, schema? }`; a new or unconfirmed address gets a confirmation email (3 a day at most); `schema` (any value) reads the app's schema again |
 | `GET /api/i/<i>/c/<c>` | owner: everything; public: `publicFields` of live records, or a public single record | list or single record |
 | `POST /api/i/<i>/c/<c>` | owner, or public when `create` is allowed | `{ data, lang?, tz? }` gives `{ record, cancel }` (201), 409 `{ taken: true }` on a unique clash |
 | `PUT /api/i/<i>/c/<c>` | owner | single record: `{ data }` |
 | `GET /api/i/<i>/c/<c>/<r>` | owner, or the guest with `x-cancel-token` | one record |
 | `DELETE /api/i/<i>/c/<c>/<r>` | owner, or the guest with `x-cancel-token` | cancel |
 | `PATCH /api/i/<i>/c/<c>/<r>` | owner | `{ status: "live" \| "done" \| "cancelled" }` |
+| `DELETE /api/i/<i>/c/<c>/<r>` by a guest on a `done` record | | 409, it cannot be cancelled any more |
 | `GET /a/<app>/<i>/<path>` | anyone | the app's public page (`index.html` when no path) |
+| `GET`, `POST /v/<i>/<token>` | the owner, from the email | GET shows a button, POST confirms the owner address |
 
 ## The `service` block
 
@@ -73,7 +85,9 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
       "labels": { "start": { "ru": "Когда", "en": "When" }, "name": { "ru": "Имя", "en": "Name" }, "note": "Тема" },
       "unique": ["start"],
       "public": ["create", "read"],
-      "publicFields": ["start"]
+      "publicFields": ["start"],
+      "step": "config.settings.duration",
+      "keepDays": 120
     },
     "config": { "single": true, "public": ["read"] }
   },
@@ -93,17 +107,25 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
 * `public`: `create` lets anyone add a record; `read` shows `publicFields` of live records (for a single
   collection: the whole record). Nothing else is ever public.
 * `unique`: up to 3 fields; among records that are not cancelled, their values together appear once.
-* `max`: live records per collection, 1 to 5000, default 1000. `title` and `labels` only make emails readable;
+* `max`: records per collection (every status), 1 to 5000, default 1000. `title` and `labels` only make emails readable;
   a label is a Russian string or `{ "ru": "...", "en": "..." }`, a field without one shows its own name.
 * `notify`: `on` is `<collection>.create` or `<collection>.cancel`; `to` is `owner` or `field:<an email field>`.
-  An optional `subject` (`{ "ru": "...", "en": "..." }`) replaces the default subject. Up to 10 rules.
+  A `field:` rule only on `create`, and only one per block. Up to 10 rules. Subjects and words are fixed by the kit.
+* `step`: minutes (1 to 1440), or `"<single collection>.<path>"` to a whole number in that record (read when a
+  record is made; none there yet means 409). Unique datetime fields must then be whole multiples of it, counted
+  in minutes from 1970 in UTC.
+* `keepDays`: records older than this (by creation) are removed by the daily job.
 
 ## Known trade offs
 
 * The kit checks types and uniqueness, not meaning. For Slots it does not know working hours, so a guest could
   book a time outside them by calling the API by hand. The app shows only free times; the owner can cancel.
-* Owner email is not confirmed. Someone could make an instance with another person's address; caps per instance
-  (50 emails a day) and rate limits keep that small.
+* An instance can ask for a confirmation email to any address: 3 a day per instance and 20 instances a day per
+  address keep that small, and the email is fixed text with one link.
+* A guest email goes to the address the guest typed, so someone can make the kit send "your booking is
+  confirmed" with a time to a stranger. It is one email per record, rate limited, with no text of the sender.
+* `step` on a value the owner changes (Slots: the meeting length) only governs new records; old ones stay where
+  they are.
 * All hosted pages share the origin kit.lsh.dev, so their `localStorage` is shared. Only LogiShell repos in the
   allowlist are served, so that is accepted.
 * Emails that gave up (5 tries over about seven hours) are not sent later by themselves.

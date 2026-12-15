@@ -52,7 +52,7 @@ no build step, no CDN. The public page links `https://shell.lsh.dev/kit/kit.css`
     },
     "notify": [
       { "on": "guests.create", "to": "owner" },
-      { "on": "guests.create", "to": "field:email", "subject": { "ru": "Вы записаны", "en": "You are on the list" } }
+      { "on": "guests.create", "to": "field:email" }
     ]
   }
 }
@@ -115,4 +115,9 @@ the page lives at `/a/rsvp/<id>/` and the script uses `await` at the top.
   Say so in your app's README. Choose `unique` so that the clash that matters is a clash of one value (Slots
   steps starts by the meeting length, so a unique `start` is enough).
 * Public read shows only `publicFields` of live records. Never list a private field there.
+* Emails are the kit's own words. The owner gets mail only after confirming the address (one email with a link);
+  the guest gets one email per record with times only, never the text they typed. Show `mail.state` calmly:
+  `unconfirmed` means "подтверди адрес по ссылке из письма", `waiting` means "письма пока не отправляются".
+* For time slots, give the collection a `step` (for example `"config.settings.duration"`) and offer only starts
+  that are whole multiples of it since 1970 in UTC; the kit refuses others.
 * No accounts for guests: the cancel token is the guest's proof. Keep it in the guest's `localStorage`.
