@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid } from '../src/schema.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid, ipKey } from '../src/schema.js';
 
 const SLOTS = {
   collections: {
@@ -167,4 +167,21 @@ test('a field called constructor is a field like any other', () => {
   const col = validateSchema({ collections: { constructor: { fields: { constructor: 'text', x: 'text' }, unique: ['constructor'] } } }).schema.collections.constructor;
   assert.deepEqual(cleanRecord({ x: 'a' }, col).data, { x: 'a' });
   assert.deepEqual(cleanRecord({ constructor: 'b' }, col).data, { constructor: 'b' });
+});
+
+test('per address keys: IPv4 as is, IPv6 by its /64', () => {
+  assert.equal(ipKey('203.0.113.7'), '203.0.113.7');
+  assert.equal(ipKey('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), '2001:db8:1:2::/64');
+  assert.equal(ipKey('2001:0db8:0001:0002::1'), '2001:db8:1:2::/64');
+  assert.equal(ipKey('2001:db8::1'), '2001:db8:0:0::/64');
+  assert.equal(ipKey('::1'), '0:0:0:0::/64');
+  assert.equal(ipKey(''), 'local');
+});
+
+test('steps: the value read from the single record must be one of the allowed lengths', () => {
+  const col = validateSchema({ collections: { b: { fields: { t: 'datetime!' }, unique: ['t'], step: 'config.settings.duration', steps: [15, 30, 45, 60] }, config: { single: true } } }).schema.collections.b;
+  assert.equal(stepOf(col, { settings: { duration: 45 } }), 45);
+  assert.equal(stepOf(col, { settings: { duration: 1 } }), undefined);
+  assert.equal(stepOf(col, { settings: { duration: 20 } }), undefined);
+  assert.match(validateSchema({ collections: { b: { fields: { t: 'datetime!' }, unique: ['t'], step: 15, steps: [15] } } }).error, /steps/);
 });

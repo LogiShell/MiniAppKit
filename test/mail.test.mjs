@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateSchema } from '../src/schema.js';
-import { compose, composeConfirm, showValue, backoff, MAX_TRIES } from '../src/mail.js';
+import { compose, composeConfirm, composeFromPayload, showValue, backoff, MAX_TRIES } from '../src/mail.js';
 
 const schema = validateSchema({
   collections: {
@@ -60,4 +60,22 @@ test('values: yes and no, json cut short', () => {
 test('backoff grows and the kit gives up after 5 tries', () => {
   assert.equal(MAX_TRIES, 5);
   assert.deepEqual([2, 3, 4, 5].map(backoff), [60, 600, 3600, 21600]);
+});
+
+test('an old style instance cannot put its own words into an email: the mail is built from the current schema', () => {
+  // What an instance made before the fix could have stored: its own collection, labels and a guest rule.
+  const old = { collections: { bookings: { title: 'Win a prize at evil.example', fields: { start: 'datetime!', email: 'email!', promo: 'text' }, labels: { start: 'Claim at evil.example', promo: 'Visit evil.example' } } } };
+  assert.ok(old);
+  const current = schema; // the app's schema in its repository today
+  const payload = { collection: 'bookings', event: 'create', who: 'guest', data: { start: '2026-12-15T09:00:00.000Z', email: 'v@x.co', promo: 'Buy at evil.example', name: 'Spam evil.example' }, lang: 'en', tz: 'Europe/Berlin', link: 'https://kit.lsh.dev/a/slots/x/' };
+  const guest = composeFromPayload(payload, current, 'Слоты');
+  assert.match(guest.text, /When: Tuesday, 15 December 2026, 10:00/);
+  assert.doesNotMatch(guest.subject + guest.text + guest.html, /evil|prize|Claim|Spam/);
+  const owner = composeFromPayload({ ...payload, who: 'owner', ownerTz: 'Europe/Berlin' }, current, 'Слоты');
+  assert.doesNotMatch(owner.subject + owner.text, /prize|Claim|Visit/);
+  assert.match(owner.text, /Имя: «Spam evil\.example»/); // a value the current schema has: quoted, marked as sent by someone
+  // a collection the app does not have any more, or a value that no longer fits its type: nothing or dropped
+  assert.equal(composeFromPayload({ ...payload, collection: 'promo' }, current, 'Слоты'), null);
+  assert.doesNotMatch(composeFromPayload({ ...payload, data: { start: 'not a time' } }, current, 'Слоты').text, /not a time/);
+  assert.equal(composeFromPayload({ ...payload, who: 'stranger' }, current, 'Слоты'), null);
 });

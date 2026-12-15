@@ -77,7 +77,7 @@ export function validateSchema(block) {
       continue;
     }
 
-    const e = only(c, ['fields', 'labels', 'unique', 'public', 'publicFields', 'max', 'title', 'step', 'keepDays'], at);
+    const e = only(c, ['fields', 'labels', 'unique', 'public', 'publicFields', 'max', 'title', 'step', 'steps', 'keepDays'], at);
     if (e) return { error: e };
     if (!plain(c.fields) || !Object.keys(c.fields).length) return { error: `${at}: нужны поля (fields).` };
     const fieldNames = Object.keys(c.fields);
@@ -122,7 +122,13 @@ export function validateSchema(block) {
       if (!Number.isInteger(c.keepDays) || c.keepDays < 1 || c.keepDays > LIMITS.keepDaysTop) return { error: `${at}: keepDays это целое от 1 до ${LIMITS.keepDaysTop}.` };
       keepDays = c.keepDays;
     }
-    collections[name] = { title, fields, labels, unique, public: pub, publicFields: [...new Set(publicFields)], max, keepDays, step: c.step };
+    let steps = null;
+    if (c.steps !== undefined) {
+      if (!Array.isArray(c.steps) || !c.steps.length || c.steps.length > 20 || c.steps.some((x) => !Number.isInteger(x) || x < 1 || x > 1440)) return { error: `${at}: steps это список минут от 1 до 1440.` };
+      if (typeof c.step !== 'string') return { error: `${at}: steps нужен только вместе с step из одиночной записи.` };
+      steps = [...new Set(c.steps)];
+    }
+    collections[name] = { title, fields, labels, unique, public: pub, publicFields: [...new Set(publicFields)], max, keepDays, step: c.step, ...(steps ? { steps } : {}) };
   }
 
   // step: unique datetime fields must sit on a grid of this many minutes (counted from 1970 in UTC), so two
@@ -224,6 +230,17 @@ export function uniqueKey(data, col) {
   return JSON.stringify(parts);
 }
 
+/** The key for per address limits: an IPv4 address as is, an IPv6 address by its /64 (one home or one server
+ *  usually holds a whole /64, so counting single v6 addresses would not limit anything). */
+export function ipKey(ip) {
+  if (!ip || !ip.includes(':')) return ip || 'local';
+  const [head, tail] = ip.toLowerCase().split('%')[0].split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail !== undefined ? (tail ? tail.split(':') : []) : [];
+  const groups = tail !== undefined ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
+
 /** The step of a collection in minutes: its number, or the number found in a single record (read by the caller
  *  and passed as `single`). null: no step. undefined: the step is declared but cannot be read yet. */
 export function stepOf(col, single) {
@@ -231,6 +248,7 @@ export function stepOf(col, single) {
   if (Number.isInteger(col.step)) return col.step;
   let v = single;
   for (const k of col.step.split('.').slice(1)) v = v && typeof v === 'object' && has(v, k) ? v[k] : undefined;
+  if (col.steps && !col.steps.includes(v)) return undefined;
   return Number.isInteger(v) && v >= 1 && v <= 1440 ? v : undefined;
 }
 
