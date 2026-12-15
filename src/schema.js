@@ -250,6 +250,17 @@ export function breaker(who, count) {
   return count >= KIT_PER_DAY[who] ? `kit wide cap: ${KIT_PER_DAY[who]} ${who} emails a day` : '';
 }
 
+/** Why a confirmation email cannot go out now, as the sentence the owner sees, or ''. Nothing is saved then. */
+export const CONFIRM_SENTENCES = {
+  sent: 'Письмо для подтверждения сегодня уже отправлено. Попробуйте завтра.',
+  kit: 'Сегодня письма для подтверждения закончились. Попробуйте завтра.',
+};
+export function confirmBlocked({ perInstance, perInstanceTop, perAddress, perAddressTop, kitWide }) {
+  if (perInstance >= perInstanceTop || perAddress >= perAddressTop) return CONFIRM_SENTENCES.sent;
+  if (breaker('confirm', kitWide)) return CONFIRM_SENTENCES.kit;
+  return '';
+}
+
 /** The key for per address limits: an IPv4 address as is, an IPv6 address by its /64 (one home or one server
  *  usually holds a whole /64, so counting single v6 addresses would not limit anything). */
 export function ipKey(ip) {

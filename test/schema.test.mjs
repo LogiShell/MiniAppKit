@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid, ipKey, normalizeAddress, breaker, KIT_PER_DAY } from '../src/schema.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec, stepOf, onGrid, ipKey, normalizeAddress, breaker, KIT_PER_DAY, confirmBlocked, CONFIRM_SENTENCES } from '../src/schema.js';
 
 const SLOTS = {
   collections: {
@@ -201,4 +201,13 @@ test('kit wide breaker: 300 guest and 100 confirmation emails a day', () => {
   assert.match(breaker('confirm', 100), /100 confirm/);
   assert.equal(breaker('owner', 10000), '');
   assert.deepEqual(KIT_PER_DAY, { guest: 300, confirm: 100 });
+});
+
+test('a confirmation held back says why, and the kit wide breaker has its own sentence', () => {
+  const base = { perInstance: 0, perInstanceTop: 3, perAddress: 0, perAddressTop: 1, kitWide: 0 };
+  assert.equal(confirmBlocked(base), '');
+  assert.equal(confirmBlocked({ ...base, perAddress: 1 }), CONFIRM_SENTENCES.sent);
+  assert.equal(confirmBlocked({ ...base, perInstance: 3 }), CONFIRM_SENTENCES.sent);
+  assert.equal(confirmBlocked({ ...base, kitWide: 100 }), 'Сегодня письма для подтверждения закончились. Попробуйте завтра.');
+  assert.equal(confirmBlocked({ ...base, kitWide: 99 }), '');
 });

@@ -1,5 +1,5 @@
 // kit.lsh.dev: one shared backend for LogiShell mini apps. The routes are listed in README.md.
-import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, isEmail, validZone, line, lang as langOf, STATUSES, has, stepOf, onGrid, ipKey, normalizeAddress, breaker } from './schema.js';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, isEmail, validZone, line, lang as langOf, STATUSES, has, stepOf, onGrid, ipKey, normalizeAddress, breaker, confirmBlocked, CONFIRM_SENTENCES } from './schema.js';
 import { composeFromPayload, composeConfirm, backoff, MAX_TRIES } from './mail.js';
 import { app as appOf, ORG, BRANCH } from './apps.js';
 
@@ -16,8 +16,7 @@ const IDLE_DAYS = 90;             // an instance nobody used for this long is re
 const CANCELLED_DAYS = 1;         // a cancelled record is removed after a day
 const INSTANCES_ALL_PER_DAY = 500; // new instances a day, all addresses together
 const GUEST_PER_ADDRESS = 3;      // guest emails a day to one address, all instances together
-const CONFIRM_PER_ADDRESS = 1;
-const CAPPED_TEXT = 'Письмо для подтверждения сегодня уже отправлено. Попробуйте завтра.';    // confirmation emails a day to one address, all instances together
+const CONFIRM_PER_ADDRESS = 1;    // confirmation emails a day to one address, all instances together
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -211,14 +210,20 @@ async function notify(env, inst, collection, event, record, byOwner) {
 /** Sends the one confirmation of a new owner address: { ids } or { capped: true } (then nothing changes). */
 async function askToConfirm(env, inst, email, origin) {
   const a = appOf(inst.app);
+  if (!a) return { capped: CONFIRM_SENTENCES.sent };
   const since = new Date(Date.now() - 864e5).toISOString();
   const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM outbox WHERE instance = ? AND who = 'confirm' AND created > ?").bind(inst.id, since).first();
-  if (!a || n >= CONFIRM_PER_DAY || await sentToday(env, email, 'confirm') >= CONFIRM_PER_ADDRESS) return { capped: true };
+  const { k } = await env.DB.prepare("SELECT COUNT(*) AS k FROM outbox WHERE who = 'confirm' AND created > ? AND status != 'skipped'").bind(since).first();
+  const blocked = confirmBlocked({ perInstance: n, perInstanceTop: CONFIRM_PER_DAY, perAddress: await sentToday(env, email, 'confirm'), perAddressTop: CONFIRM_PER_ADDRESS, kitWide: k });
+  if (blocked) return { capped: blocked };
+  // The address and its token are saved only once the email is really queued, so the shell never promises a
+  // confirmation that the kit wide breaker held back.
   const token = randomHex(16);
-  await env.DB.prepare('UPDATE instances SET owner_email = ?, owner_verified = 0, verify_hash = ? WHERE id = ?').bind(email, await sha256(token), inst.id).run();
   const mail = composeConfirm({ appName: a.name, link: `${origin}/v/${inst.id}/${token}` });
   const queued = await queueMail(env, inst, null, 'confirm', email, mail, null);
-  return { ids: queued ? [queued] : [] };
+  if (!queued) return { capped: CONFIRM_SENTENCES.kit };
+  await env.DB.prepare('UPDATE instances SET owner_email = ?, owner_verified = 0, verify_hash = ? WHERE id = ?').bind(email, await sha256(token), inst.id).run();
+  return { ids: [queued] };
 }
 
 async function mailState(env, inst) {
@@ -366,7 +371,7 @@ async function createInstance(req, env, ctx, ip, origin) {
     .bind(id, v.app, await sha256(key), JSON.stringify(s.schema), tz, now, now, creator).run();
   if (ownerEmail) {
     const r = await askToConfirm(env, { id, app: v.app }, ownerEmail, origin);
-    if (r.capped) return json({ id, key, link: `${origin}/a/${v.app}/${id}/`, emailError: CAPPED_TEXT }, 201);
+    if (r.capped) return json({ id, key, link: `${origin}/a/${v.app}/${id}/`, emailError: r.capped }, 201);
     if (r.ids.length) ctx.waitUntil(sendNow(env, r.ids));
   }
   return json({ id, key, link: `${origin}/a/${v.app}/${id}/` }, 201);
@@ -421,7 +426,7 @@ async function instanceApi(req, env, ctx, ip, id, rest, origin) {
       if (sets.length) await env.DB.prepare(`UPDATE instances SET ${sets.join(', ')} WHERE id = ?`).bind(...args, id).run();
       if (confirm) {
         const r = await askToConfirm(env, inst, confirm, origin);
-        if (r.capped) return fail(429, CAPPED_TEXT, { capped: true });
+        if (r.capped) return fail(429, r.capped, { capped: true });
         if (r.ids.length) ctx.waitUntil(sendNow(env, r.ids));
       }
       return json({ ok: true });
