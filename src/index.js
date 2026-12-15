@@ -224,7 +224,7 @@ async function cleanup(env) {
   for (const inst of all) {
     let schema;
     try { schema = JSON.parse(inst.schema); } catch { continue; }
-    for (const [name, col] of Object.entries(schema.collections)) {
+    for (const [name, col] of Object.entries((schema && schema.collections) || {})) {
       if (col.single || !col.keepDays) continue;
       await env.DB.prepare("DELETE FROM records WHERE instance = ? AND collection = ? AND created < ?").bind(inst.id, name, new Date(now - col.keepDays * day).toISOString()).run();
     }
