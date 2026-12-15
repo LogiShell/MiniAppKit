@@ -20,6 +20,14 @@ const WORDS = {
   },
 };
 
+/** The name of a field in a language: its label, or the field name made readable. */
+export function label(col, f, L) {
+  const l = col.labels[f] || {};
+  if (l[L]) return l[L];
+  const plain = f.replace(/_/g, ' ');
+  return plain.charAt(0).toUpperCase() + plain.slice(1);
+}
+
 /** A value as a person reads it: a time in their zone, yes or no, text as is. */
 export function showValue(v, spec, lang, tz) {
   const W = WORDS[lang];
@@ -48,7 +56,7 @@ export function compose({ appName, col, data, event, who, rule, lang, tz, ownerT
     || (who === 'owner' ? W[event](title) : event === 'create' ? W.guestCreate(appName) : W.guestCancel(appName));
   const rows = Object.entries(col.fields)
     .filter(([f]) => data[f] !== undefined && data[f] !== '')
-    .map(([f, spec]) => [(L === 'ru' && col.labels[f]) || f, showValue(data[f], spec, L, zone)]);
+    .map(([f, spec]) => [label(col, f, L), showValue(data[f], spec, L, zone)]);
   const intro = (who === 'owner' ? W.ownerIntro : W.guestIntro)[event];
 
   const text = [intro, '', ...rows.map(([k, v]) => `${k}: ${v}`), '', ...(link ? [`${W.open}: ${link}`, ''] : []), W.foot].join('\n');

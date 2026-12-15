@@ -32,14 +32,14 @@ function only(obj, keys, where) {
   return extra.length ? `${where}: лишнее поле «${extra[0]}».` : '';
 }
 
-function bilingual(v, where) {
+function bilingual(v, where, max = LIMITS.subject) {
   if (v === undefined) return { value: undefined };
   if (!plain(v)) return { error: `${where}: нужен объект { "ru": "...", "en": "..." }.` };
   const out = {};
   for (const [k, t] of Object.entries(v)) {
     if (!['ru', 'en'].includes(k)) return { error: `${where}: язык «${k}» не поддерживается, только ru и en.` };
-    if (!line(t, LIMITS.subject)) return { error: `${where}: пустой текст.` };
-    out[k] = line(t, LIMITS.subject);
+    if (!line(t, max)) return { error: `${where}: пустой текст.` };
+    out[k] = line(t, max);
   }
   return { value: out };
 }
@@ -91,8 +91,10 @@ export function validateSchema(block) {
       if (!plain(c.labels)) return { error: `${at}: labels должен быть объектом.` };
       for (const [f, l] of Object.entries(c.labels)) {
         if (!fields[f]) return { error: `${at}: в labels поле «${f}», которого нет в fields.` };
-        if (!line(l, LIMITS.label)) return { error: `${at}: пустая подпись у поля «${f}».` };
-        labels[f] = line(l, LIMITS.label);
+        const pair = str(l) ? { value: { ru: line(l, LIMITS.label) } } : bilingual(l, `${at}, подпись поля «${f}»`, LIMITS.label);
+        if (pair.error) return { error: pair.error };
+        if (!pair.value.ru && !pair.value.en) return { error: `${at}: пустая подпись у поля «${f}».` };
+        labels[f] = pair.value;
       }
     }
     const unique = c.unique === undefined ? [] : c.unique;
@@ -148,6 +150,8 @@ export function cleanValue(v, spec, name) {
     case 'email': { const t = line(v, CAP.email + 1); return isEmail(t) ? { value: t } : { error: 'Проверьте email.' }; }
     case 'datetime': {
       if (!str(v) || !ISO.test(v.trim())) return { error: `Поле «${name}»: нужно время в формате ISO.` };
+      const [y, mo, day] = v.trim().slice(0, 10).split('-').map(Number);
+      if (mo < 1 || mo > 12 || day < 1 || day > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return { error: `Поле «${name}»: такого времени нет.` };
       const d = new Date(v.trim());
       if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 2000 || d.getUTCFullYear() > 2200) return { error: `Поле «${name}»: такого времени нет.` };
       return { value: d.toISOString() };
@@ -168,10 +172,11 @@ export function cleanRecord(input, col) {
   if (!plain(input)) return { error: 'Пустой запрос.' };
   const data = {};
   for (const [name, spec] of Object.entries(col.fields)) {
-    const r = cleanValue(input[name], spec, col.labels[name] || name);
+    const label = (col.labels[name] && (col.labels[name].ru || col.labels[name].en)) || name;
+    const r = cleanValue(input[name], spec, label);
     if (r.error) return { error: r.error };
     if (r.value === undefined) {
-      if (spec.required) return { error: requiredText(name, spec, col.labels[name]) };
+      if (spec.required) return { error: requiredText(name, spec, label) };
       continue;
     }
     data[name] = r.value;
@@ -183,7 +188,7 @@ export function cleanRecord(input, col) {
 function requiredText(name, spec, label) {
   if (spec.type === 'email') return 'Проверьте email.';
   if (name === 'name') return 'Напишите имя.';
-  return `Заполните поле «${label || name}».`;
+  return `Заполните поле «${label}».`;
 }
 
 /** The value that must be unique among live records, or null when the collection has none or a value is missing. */

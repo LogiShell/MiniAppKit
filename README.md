@@ -70,7 +70,7 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
     "bookings": {
       "title": "Брони",
       "fields": { "start": "datetime!", "name": "text!", "email": "email!", "company": "text", "note": "long" },
-      "labels": { "start": "Когда", "name": "Имя", "email": "Email", "company": "Компания", "note": "Тема" },
+      "labels": { "start": { "ru": "Когда", "en": "When" }, "name": { "ru": "Имя", "en": "Name" }, "note": "Тема" },
       "unique": ["start"],
       "public": ["create", "read"],
       "publicFields": ["start"]
@@ -93,7 +93,8 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
 * `public`: `create` lets anyone add a record; `read` shows `publicFields` of live records (for a single
   collection: the whole record). Nothing else is ever public.
 * `unique`: up to 3 fields; among records that are not cancelled, their values together appear once.
-* `max`: live records per collection, 1 to 5000, default 1000. `title` and `labels` only make emails readable.
+* `max`: live records per collection, 1 to 5000, default 1000. `title` and `labels` only make emails readable;
+  a label is a Russian string or `{ "ru": "...", "en": "..." }`, a field without one shows its own name.
 * `notify`: `on` is `<collection>.create` or `<collection>.cancel`; `to` is `owner` or `field:<an email field>`.
   An optional `subject` (`{ "ru": "...", "en": "..." }`) replaces the default subject. Up to 10 rules.
 

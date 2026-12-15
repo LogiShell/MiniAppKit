@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { validateSchema, cleanRecord, cleanSingle, publicView, recipients, uniqueKey, fieldSpec } from '../src/schema.js';
+
+const SLOTS = {
+  collections: {
+    bookings: {
+      title: 'Брони',
+      fields: { start: 'datetime!', name: 'text!', email: 'email!', company: 'text', note: 'long' },
+      labels: { start: 'Когда', name: { ru: 'Имя', en: 'Name' } },
+      unique: ['start'],
+      public: ['create', 'read'],
+      publicFields: ['start'],
+    },
+    config: { single: true, public: ['read'] },
+  },
+  notify: [
+    { on: 'bookings.create', to: 'owner' },
+    { on: 'bookings.create', to: 'field:email', subject: { ru: 'Встреча назначена', en: 'Your meeting is booked' } },
+    { on: 'bookings.cancel', to: 'owner' },
+  ],
+};
+const ok = () => validateSchema(SLOTS).schema;
+
+test('a valid block comes back normalised', () => {
+  const s = ok();
+  assert.deepEqual(s.collections.bookings.fields.start, { type: 'datetime', required: true });
+  assert.deepEqual(s.collections.bookings.fields.company, { type: 'text', required: false });
+  assert.equal(s.collections.bookings.max, 1000);
+  assert.deepEqual(s.collections.config, { single: true, title: 'config', public: ['read'] });
+  assert.deepEqual(s.collections.bookings.labels, { start: { ru: 'Когда' }, name: { ru: 'Имя', en: 'Name' } });
+  assert.equal(s.notify.length, 3);
+  assert.deepEqual(s.notify[1], { collection: 'bookings', event: 'create', to: 'field:email', subject: { ru: 'Встреча назначена', en: 'Your meeting is booked' } });
+});
+
+test('field specs: known types only, ! for required', () => {
+  assert.deepEqual(fieldSpec('json'), { type: 'json', required: false });
+  assert.equal(fieldSpec('string'), null);
+  assert.equal(fieldSpec('text!!'), null);
+  assert.equal(fieldSpec(5), null);
+});
+
+test('bad blocks give one plain sentence each', () => {
+  const bad = (block, re) => { const r = validateSchema(block); assert.ok(r.error, JSON.stringify(block)); assert.match(r.error, re); };
+  bad(null, /service/);
+  bad({ collections: {} }, /хотя бы одна/);
+  bad({ collections: { a: { fields: { x: 'text' } } }, extra: 1 }, /лишнее поле «extra»/);
+  bad({ collections: { Bad: { fields: { x: 'text' } } } }, /латинских/);
+  bad({ collections: { a: { fields: { x: 'string' } } } }, /неизвестный тип/);
+  bad({ collections: { a: { fields: { 'x-y': 'text' } } } }, /имя поля/);
+  bad({ collections: { a: { fields: {} } } }, /нужны поля/);
+  bad({ collections: { a: { fields: { x: 'text' }, unique: ['y'] } } }, /unique поле «y»/);
+  bad({ collections: { a: { fields: { x: 'long' }, unique: ['x'] } } }, /не может быть в unique/);
+  bad({ collections: { a: { fields: { x: 'text' }, public: ['delete'] } } }, /только "create" и "read"/);
+  bad({ collections: { a: { fields: { x: 'text' }, public: ['read'] } } }, /перечисли publicFields/);
+  bad({ collections: { a: { fields: { x: 'text' }, publicFields: ['x'] } } }, /ничего не откроют/);
+  bad({ collections: { a: { fields: { x: 'text' }, max: 0 } } }, /max/);
+  bad({ collections: { a: { fields: { x: 'text' }, labels: { y: 'Y' } } } }, /labels поле «y»/);
+  bad({ collections: { a: { single: true, fields: { x: 'text' } } } }, /лишнее поле «fields»/);
+  bad({ collections: { a: { single: true, public: ['create'] } } }, /только владелец/);
+  bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'b.create', to: 'owner' }] }, /notify, правило 1/);
+  bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.update', to: 'owner' }] }, /notify/);
+  bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.create', to: 'field:x' }] }, /типа email/);
+  bad({ collections: { a: { fields: { x: 'text' } } }, notify: [{ on: 'a.create', to: 'owner', subject: { de: 'Hallo' } }] }, /de/);
+  const many = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`c${i}`, { single: true }]));
+  bad({ collections: many }, /не больше 10/);
+  const wide = Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`f${i}`, 'text']));
+  bad({ collections: { a: { fields: wide } } }, /не больше 30/);
+});
+
+test('a record: unknown fields dropped, required ones present, types checked', () => {
+  const col = ok().collections.bookings;
+  const r = cleanRecord({ start: '2026-12-15T10:00:00+01:00', name: '  Анна ', email: 'anna@example.com', note: 'a\nb', evil: '<script>' }, col);
+  assert.deepEqual(r.data, { start: '2026-12-15T09:00:00.000Z', name: 'Анна', email: 'anna@example.com', note: 'a\nb' });
+  assert.equal(r.ukey, '["2026-12-15T09:00:00.000Z"]');
+  assert.match(cleanRecord({ start: '2026-12-15T09:00:00Z', email: 'a@b.co' }, col).error, /имя/);
+  assert.match(cleanRecord({ start: '2026-12-15T09:00:00Z', name: 'A', email: 'nope' }, col).error, /email/);
+  assert.match(cleanRecord({ start: '2026-12-15T09:00:00Z', name: 'A' }, col).error, /email/);
+  assert.match(cleanRecord({ start: 'tomorrow', name: 'A', email: 'a@b.co' }, col).error, /ISO/);
+  assert.match(cleanRecord({ start: '2026-02-31T09:00:00Z', name: 'A', email: 'a@b.co' }, col).error, /Когда/);
+  assert.match(cleanRecord({ name: 'A', email: 'a@b.co' }, col).error, /Когда/);
+  assert.equal(cleanRecord('x', col).error, 'Пустой запрос.');
+});
+
+test('the same instant in two spellings is one unique key', () => {
+  const col = ok().collections.bookings;
+  const a = cleanRecord({ start: '2026-12-15T09:00Z', name: 'A', email: 'a@b.co' }, col);
+  const b = cleanRecord({ start: '2026-12-15T10:00:00.000+01:00', name: 'B', email: 'b@b.co' }, col);
+  assert.equal(a.ukey, b.ukey);
+});
+
+test('caps: text 200, long 4000, numbers, bools, json', () => {
+  const col = validateSchema({ collections: { a: { fields: { t: 'text', l: 'long', n: 'number', b: 'bool', j: 'json' } } } }).schema.collections.a;
+  const r = cleanRecord({ t: 'x'.repeat(500), l: 'y'.repeat(9000), n: '42', b: false, j: { a: [1, 2] } }, col);
+  assert.equal(r.data.t.length, 200);
+  assert.equal(r.data.l.length, 4000);
+  assert.equal(r.data.n, 42);
+  assert.equal(r.data.b, false);
+  assert.deepEqual(r.data.j, { a: [1, 2] });
+  assert.equal(r.ukey, null);
+  assert.match(cleanRecord({ n: 'abc' }, col).error, /число/);
+  assert.match(cleanRecord({ b: 'yes' }, col).error, /да или нет/);
+  assert.match(cleanRecord({ j: 'z'.repeat(40000) }, col).error, /большое/);
+  assert.match(cleanRecord({ t: 5 }, col).error, /текст/);
+});
+
+test('single records: an object up to 32 KB', () => {
+  assert.deepEqual(cleanSingle({ a: 1 }).data, { a: 1 });
+  assert.ok(cleanSingle([1]).error);
+  assert.ok(cleanSingle({ a: 'x'.repeat(40000) }).error);
+});
+
+test('the public sees only publicFields', () => {
+  const col = ok().collections.bookings;
+  assert.deepEqual(publicView({ start: 's', name: 'Анна', email: 'a@b.co' }, col), { start: 's' });
+});
+
+test('notify: owner without email is skipped, the guest gets the field address', () => {
+  const s = ok();
+  const data = { start: 's', name: 'Анна', email: 'anna@example.com' };
+  assert.deepEqual(recipients(s, 'bookings', 'create', data, null).map((x) => [x.who, x.to]), [['guest', 'anna@example.com']]);
+  assert.deepEqual(recipients(s, 'bookings', 'create', data, 'o@x.co').map((x) => x.who), ['owner', 'guest']);
+  assert.deepEqual(recipients(s, 'bookings', 'cancel', data, 'o@x.co').map((x) => x.who), ['owner']);
+  assert.deepEqual(recipients(s, 'config', 'create', data, 'o@x.co'), []);
+});
+
+test('uniqueKey needs every unique field', () => {
+  const col = validateSchema({ collections: { a: { fields: { d: 'text', t: 'text' }, unique: ['d', 't'] } } }).schema.collections.a;
+  assert.equal(uniqueKey({ d: '1', t: '2' }, col), '["1","2"]');
+  assert.equal(uniqueKey({ d: '1' }, col), null);
+});
