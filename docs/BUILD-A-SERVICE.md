@@ -106,8 +106,8 @@ async function leave() {
 }
 ```
 
-`public/index.html` loads `page.js` with a relative path (`<script src="page.js">`), because the page lives at
-`/a/rsvp/<id>/`.
+`public/index.html` loads it as a module with a relative path (`<script type="module" src="page.js">`), because
+the page lives at `/a/rsvp/<id>/` and the script uses `await` at the top.
 
 ## What the kit does not do
 
