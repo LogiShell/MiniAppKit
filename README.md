@@ -10,7 +10,11 @@ its own:
 * its public pages served at `https://kit.lsh.dev/a/<app>/<instance>/`.
 
 It is content, not the LogiShell platform: this repository only, one Worker (`service-kit`), one D1 database, one
-queue used only for email retries. Slots (LogiShell/shell-slots) is the first app on it.
+queue used only for email retries. Slots ([SlotsShell](https://github.com/LogiShell/SlotsShell)) is the first app on it.
+
+Core (CoreMonorepo, GitHub LogiShell/Monorepo until the rename) does not pin or bind it: there is no entry in
+`components.lock.json` or `services/registry.json`. Apps reach it over HTTPS at kit.lsh.dev, and only apps listed in
+`src/apps.js` are served. A change reaches users by `npm run deploy` from `main`; there are no release tags.
 
 How to build a new app on it: [docs/BUILD-A-SERVICE.md](docs/BUILD-A-SERVICE.md).
 
@@ -157,4 +161,9 @@ All under `https://kit.lsh.dev`. JSON in, JSON out. `<i>` is an instance id, `<c
   `.dev.vars`, never set in production: `MAIL_OFF=1` makes every send fail, to see the retry path;
   `PAGES_FROM=http://localhost:8791` reads app files from a local folder server (`python3 -m http.server 8791` in
   the folder that holds the app repositories) instead of GitHub.
-* Deploy: `npm run deploy` (Cloudflare token from Doppler, project logishell). Migrations: `npm run db:remote`.
+* Clean clone: no install step, the scripts fetch Wrangler 4 through `pnpm dlx`. Doppler (project logishell, config dev)
+  is needed only for `db:remote` and `deploy`.
+* Deploy: `npm run deploy` (Cloudflare token from Doppler, project logishell). Migrations: `npm run db:remote`, before the
+  deploy that needs them.
+* Roll back: `doppler run --project logishell --config dev -- pnpm dlx wrangler@4 rollback` returns the previous Worker
+  version, or deploy an earlier commit. D1 migrations do not roll back, so keep each one compatible with the code before it.
